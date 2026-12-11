@@ -1,0 +1,15 @@
+# Ignore everything by default (allowlist only Python scripts and .gitignore)
+*
+
+# Allow directory traversal so Python scripts in subdirectories can be tracked
+!*/
+
+# Allow .gitignore and Python scripts
+!.gitignore
+!*.py
+
+# Explicitly exclude XML configuration files, VS Code settings, and Python caches
+*.xml
+.vscode/
+__pycache__/
+test_importer.py
