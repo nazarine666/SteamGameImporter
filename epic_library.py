@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import urllib.parse
 import winreg
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ class EpicGame:
     is_installed: bool = False
     install_dir: str = ""
     launch_executable: str = ""
+    launch_command: str = ""
     is_dlc_or_extra: bool = False
     categories: List[str] = field(default_factory=list)
     platforms: List[str] = field(default_factory=list)
@@ -186,6 +188,74 @@ def detect_legacy_manifests_dir() -> str:
         if os.path.isdir(candidate):
             return os.path.normpath(candidate)
     return ""
+
+
+def detect_python_executable(prefer_windowless: bool = True) -> str:
+    """
+    Detect the Python executable for running EpicGameLauncher.py.
+    Prefers pythonw.exe alongside the current interpreter so no console window flashes
+    over Steam Big Picture / Remote Play streams.
+    """
+    current = os.path.normpath(sys.executable) if sys.executable else ""
+    if prefer_windowless and current:
+        pythonw = os.path.join(os.path.dirname(current), "pythonw.exe")
+        if os.path.isfile(pythonw):
+            return os.path.normpath(pythonw)
+    return current
+
+
+def detect_stream_launcher_script() -> str:
+    """Return the default path to EpicGameLauncher.py alongside this module."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.normpath(os.path.join(here, "EpicGameLauncher.py"))
+
+
+def _quote_windows_arg(value: str) -> str:
+    """
+    Quote a Windows command-line argument safely for CreateProcess / CommandLineToArgvW.
+    Strips trailing backslashes (except bare drive roots like 'C:\\') so they cannot
+    escape the closing double quote.
+    """
+    cleaned = str(value).strip().strip('"')
+    if len(cleaned) > 3:
+        cleaned = cleaned.rstrip("\\")
+    return f'"{cleaned}"'
+
+
+def build_stream_launch_options(
+    launcher_script: str,
+    epic_launcher_exe: str,
+    game: EpicGame,
+    launch_uri: str,
+    epic_data_dir: str = "",
+    legacy_manifests_dir: str = "",
+) -> str:
+    """
+    Build the Steam LaunchOptions string for invoking EpicGameLauncher.py via Python
+    with all parameters needed to launch the Epic game and monitor its process(es).
+    """
+    parts: List[str] = [
+        _quote_windows_arg(launcher_script),
+        "--launcher",
+        _quote_windows_arg(epic_launcher_exe),
+        "--uri",
+        _quote_windows_arg(launch_uri),
+    ]
+    if game.namespace_id:
+        parts.extend(["--namespace", _quote_windows_arg(game.namespace_id)])
+    if game.item_id:
+        parts.extend(["--item-id", _quote_windows_arg(game.item_id)])
+    if game.app_name:
+        parts.extend(["--app-name", _quote_windows_arg(game.app_name)])
+    if game.install_dir:
+        parts.extend(["--install-dir", _quote_windows_arg(game.install_dir)])
+    if game.launch_executable:
+        parts.extend(["--game-exe", _quote_windows_arg(game.launch_executable)])
+    if epic_data_dir:
+        parts.extend(["--epic-data-dir", _quote_windows_arg(epic_data_dir)])
+    if legacy_manifests_dir:
+        parts.extend(["--legacy-manifests-dir", _quote_windows_arg(legacy_manifests_dir)])
+    return " ".join(parts)
 
 
 def _resolve_cached_image(images_dir: str, md5_hash: Optional[str]) -> str:
@@ -336,12 +406,14 @@ def scan_eglv2_library(eglv2_dir: str) -> List[EpicGame]:
             is_installed = False
             install_dir = ""
             launch_exe = ""
+            launch_cmd = ""
             if inst and inst.get("complete", True):
                 d = str(inst.get("dir") or "")
                 if d and os.path.isdir(d):
                     is_installed = True
                     install_dir = d
                     launch_exe = str(inst.get("launchExecutable") or "")
+                    launch_cmd = str(inst.get("launchCommand") or "").strip()
 
             games_by_rel[rel_id] = EpicGame(
                 title=title,
@@ -351,6 +423,7 @@ def scan_eglv2_library(eglv2_dir: str) -> List[EpicGame]:
                 is_installed=is_installed,
                 install_dir=install_dir,
                 launch_executable=launch_exe,
+                launch_command=launch_cmd,
                 is_dlc_or_extra=is_dlc_or_extra,
                 categories=sorted(cat_set),
                 platforms=sorted(platforms_set),
@@ -387,6 +460,7 @@ def scan_legacy_manifests(manifests_dir: str) -> List[EpicGame]:
 
         install_dir = str(data.get("InstallLocation") or "")
         launch_exe = str(data.get("LaunchExecutable") or "")
+        launch_cmd = str(data.get("LaunchCommand") or "").strip()
         main_app = str(data.get("MainGameAppName") or "")
         is_dlc = bool(main_app and main_app != an)
         is_installed = bool(install_dir and os.path.isdir(install_dir))
@@ -400,6 +474,7 @@ def scan_legacy_manifests(manifests_dir: str) -> List[EpicGame]:
                 is_installed=is_installed,
                 install_dir=install_dir,
                 launch_executable=launch_exe,
+                launch_command=launch_cmd,
                 is_dlc_or_extra=is_dlc,
                 categories=["games"] if not is_dlc else ["addons"],
                 platforms=["Windows"],

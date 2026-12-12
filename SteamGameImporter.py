@@ -25,9 +25,12 @@ import ExtendedDialogs
 from epic_library import (
     DEFAULT_LAUNCH_URI_TEMPLATE,
     EpicGame,
+    build_stream_launch_options,
     detect_eglv2_data_dir,
     detect_epic_launcher_exe,
     detect_legacy_manifests_dir,
+    detect_python_executable,
+    detect_stream_launcher_script,
     find_matching_steam_shortcut,
     scan_epic_library,
 )
@@ -48,6 +51,116 @@ from steam_shortcuts import (
 
 
 APP_TITLE = "Steam Game Importer (Epic Games -> Steam)"
+
+IMPORT_MODE_INDIRECT = 0
+IMPORT_MODE_DIRECT = 1
+IMPORT_MODE_STREAM = 2
+
+
+class ImportModeDialog(wx.Dialog):
+    """Radio-box dialog for selecting the Epic Games import launch mode (defaults to Direct)."""
+
+    MODE_CHOICES = [
+        "Indirect — Launch via Epic Games Launcher  [Epic (Indirect)]",
+        "Direct — Launch the game executable directly  [Epic (Direct)]",
+        "Stream — Launch via EpicGameLauncher.py for Steam Streaming  [Epic (Launcher)]",
+    ]
+
+    MODE_DESCRIPTIONS = {
+        IMPORT_MODE_INDIRECT: (
+            "Launches EpicGamesLauncher.exe with the game's indirect URI "
+            "(com.epicgames.launcher://apps/...). Supports install on demand."
+        ),
+        IMPORT_MODE_DIRECT: (
+            "Identifies each installed game's executable and uses it directly as the "
+            "Steam shortcut target (plus any launch arguments from Epic)."
+        ),
+        IMPORT_MODE_STREAM: (
+            "Launches EpicGameLauncher.py, which triggers Epic's indirect launch and "
+            "monitors processes from the game's installation directory until the game "
+            "exits so Steam Streaming stays active."
+        ),
+    }
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        total_selected: int,
+        installed_with_exe: int,
+        default_mode: int = IMPORT_MODE_DIRECT,
+    ):
+        style = wx.DEFAULT_DIALOG_STYLE
+        super().__init__(parent, wx.ID_ANY, title="Select Epic Import Mode", style=style)
+
+        self.uninstalled_count = max(0, total_selected - installed_with_exe)
+
+        main_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        summary = wx.StaticText(
+            self,
+            label=(
+                f"Choose how to import {total_selected} selected Epic game(s) into Steam "
+                f"({installed_with_exe} with local executable, {self.uninstalled_count} uninstalled):"
+            ),
+        )
+        main_sizer.Add(summary, 0, wx.ALL | wx.EXPAND, 12)
+
+        self.radioBox = wx.RadioBox(
+            self,
+            label="Epic Import Option",
+            choices=self.MODE_CHOICES,
+            majorDimension=1,
+            style=wx.RA_SPECIFY_COLS,
+        )
+        self.radioBox.SetSelection(default_mode)
+        self.radioBox.Bind(wx.EVT_RADIOBOX, self._on_mode_changed)
+        main_sizer.Add(self.radioBox, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
+        self.lblDescription = wx.StaticText(self, label="")
+        self.lblDescription.Wrap(520)
+        main_sizer.Add(self.lblDescription, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
+        self.chkFallbackIndirect = wx.CheckBox(
+            self,
+            label=(
+                f"Fall back to Indirect launch for {self.uninstalled_count} uninstalled game(s) "
+                "without a local executable"
+            ),
+        )
+        self.chkFallbackIndirect.SetValue(True)
+        if self.uninstalled_count > 0:
+            main_sizer.Add(self.chkFallbackIndirect, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        else:
+            self.chkFallbackIndirect.Hide()
+
+        btn_sizer = self.CreateButtonSizer(wx.OK | wx.CANCEL)
+        if btn_sizer:
+            main_sizer.Add(btn_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+        ok_btn = self.FindWindowById(wx.ID_OK)
+        if ok_btn:
+            ok_btn.SetDefault()
+
+        self._update_mode_ui()
+        self.SetSizerAndFit(main_sizer)
+        self.CentreOnParent()
+
+    def _on_mode_changed(self, event: wx.CommandEvent) -> None:
+        self._update_mode_ui()
+        self.Layout()
+        self.Fit()
+
+    def _update_mode_ui(self) -> None:
+        mode = self.GetSelectedMode()
+        self.lblDescription.SetLabel(self.MODE_DESCRIPTIONS.get(mode, ""))
+        self.lblDescription.Wrap(520)
+        self.chkFallbackIndirect.Enable(mode == IMPORT_MODE_DIRECT and self.uninstalled_count > 0)
+
+    def GetSelectedMode(self) -> int:
+        return self.radioBox.GetSelection()
+
+    def GetFallbackToIndirect(self) -> bool:
+        return self.chkFallbackIndirect.GetValue()
 
 
 class ShortcutDetailsDialog(wx.Dialog):
@@ -122,6 +235,8 @@ class SteamGameImporterFrame(wx.Frame):
         default_epic_exe = detect_epic_launcher_exe()
         default_eglv2_dir = detect_eglv2_data_dir()
         default_legacy_dir = detect_legacy_manifests_dir()
+        default_python_exe = detect_python_executable(prefer_windowless=True)
+        default_stream_script = detect_stream_launcher_script()
 
         # Paths
         self.cfgSteamPath = ConfigItem.ConfigItem(
@@ -158,6 +273,20 @@ class SteamGameImporterFrame(wx.Frame):
             "Epic Legacy Manifests Dir",
             defaultValue=default_legacy_dir,
             variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgPythonExe = ConfigItem.ConfigItem(
+            self.config,
+            "/Paths/PythonExecutable",
+            "Python Executable (for Streaming)",
+            defaultValue=default_python_exe,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+        self.cfgStreamLauncherScript = ConfigItem.ConfigItem(
+            self.config,
+            "/Paths/StreamLauncherScript",
+            "EpicGameLauncher.py Script",
+            defaultValue=default_stream_script,
+            variableType=ConfigItem.TYPE_FILE,
         )
 
         # Import options
@@ -966,18 +1095,6 @@ class SteamGameImporterFrame(wx.Frame):
             )
             return
 
-        epic_exe = (self.cfgEpicLauncherExe.ReadStringValue() or "").strip()
-        if not epic_exe or not os.path.isfile(epic_exe):
-            wx.MessageBox(
-                f"Epic Games Launcher executable not found:\n{epic_exe or '(not configured)'}\n\n"
-                "Please set the path to EpicGamesLauncher.exe in Configuration.",
-                "Epic Launcher Not Found",
-                wx.OK | wx.ICON_ERROR,
-                self,
-            )
-            self.OnOpenSettings(None)
-            return
-
         shortcuts_path = self._current_shortcuts_path()
         if not shortcuts_path:
             wx.MessageBox(
@@ -993,32 +1110,125 @@ class SteamGameImporterFrame(wx.Frame):
         if not self._warn_if_steam_running():
             return
 
+        installed_with_exe = sum(1 for g in selected_games if g.full_exe_path)
+        uninstalled_count = len(selected_games) - installed_with_exe
+
+        mode_dlg = ImportModeDialog(
+            self,
+            total_selected=len(selected_games),
+            installed_with_exe=installed_with_exe,
+            default_mode=IMPORT_MODE_DIRECT,
+        )
+        try:
+            if mode_dlg.ShowModal() != wx.ID_OK:
+                return
+            import_mode = mode_dlg.GetSelectedMode()
+            fallback_to_indirect = mode_dlg.GetFallbackToIndirect()
+        finally:
+            mode_dlg.Destroy()
+
+        epic_exe = (self.cfgEpicLauncherExe.ReadStringValue() or "").strip()
+        needs_epic_exe = (
+            import_mode in (IMPORT_MODE_INDIRECT, IMPORT_MODE_STREAM)
+            or (import_mode == IMPORT_MODE_DIRECT and fallback_to_indirect and uninstalled_count > 0)
+        )
+        if needs_epic_exe and (not epic_exe or not os.path.isfile(epic_exe)):
+            wx.MessageBox(
+                f"Epic Games Launcher executable not found:\n{epic_exe or '(not configured)'}\n\n"
+                "Please set the path to EpicGamesLauncher.exe in Configuration.",
+                "Epic Launcher Not Found",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            self.OnOpenSettings(None)
+            return
+
+        python_exe = (self.cfgPythonExe.ReadStringValue() or "").strip()
+        stream_script = (self.cfgStreamLauncherScript.ReadStringValue() or "").strip()
+        if import_mode == IMPORT_MODE_STREAM:
+            if not python_exe or not os.path.isfile(python_exe):
+                wx.MessageBox(
+                    f"Python executable for streaming not found:\n{python_exe or '(not configured)'}\n\n"
+                    "Please set Python Executable (for Streaming) in Configuration.",
+                    "Python Executable Not Found",
+                    wx.OK | wx.ICON_ERROR,
+                    self,
+                )
+                self.OnOpenSettings(None)
+                return
+            if not stream_script or not os.path.isfile(stream_script):
+                wx.MessageBox(
+                    f"EpicGameLauncher.py script not found:\n{stream_script or '(not configured)'}\n\n"
+                    "Please set EpicGameLauncher.py Script in Configuration.",
+                    "Stream Launcher Script Not Found",
+                    wx.OK | wx.ICON_ERROR,
+                    self,
+                )
+                self.OnOpenSettings(None)
+                return
+
+        if import_mode == IMPORT_MODE_DIRECT and installed_with_exe == 0 and not fallback_to_indirect:
+            wx.MessageBox(
+                "None of the selected games have a local executable installed on disk.\n\n"
+                "Install the game(s) first, enable 'Fall back to Indirect launch', or choose "
+                "Indirect / Stream mode.",
+                "No Installed Executables Found",
+                wx.OK | wx.ICON_INFORMATION,
+                self,
+            )
+            return
+
         update_existing = self.cfgUpdateExisting.ReadBooleanValue()
         import_art = self.cfgImportCoverArt.ReadBooleanValue()
         silent_launch = self.cfgSilentLaunch.ReadBooleanValue()
         uri_template = (self.cfgLaunchUriTemplate.ReadStringValue() or "").strip()
         steam_tag = (self.cfgSteamTag.ReadStringValue() or "").strip()
         do_backup = self.cfgBackupShortcuts.ReadBooleanValue()
+        eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
+        legacy_dir = (self.cfgEpicLegacyDir.ReadStringValue() or "").strip()
 
         new_count = sum(1 for g in selected_games if g.relationship_id not in self.epic_match_map)
         existing_count = len(selected_games) - new_count
-        existing_action = "update to indirect launch" if update_existing else "skip"
 
-        confirm_msg = (
-            f"Import {len(selected_games)} selected Epic game(s) into Steam?\n\n"
-            f"  New shortcuts to add: {new_count}\n"
-            f"  Already in Steam (will {existing_action}): {existing_count}\n"
-            f"  Launcher Exe: {epic_exe}\n"
-            f"  Steam Tag: {steam_tag or '(none)'}\n"
-            f"  Copy cached cover art to Steam grid: {'Yes' if import_art else 'No'}\n"
-            f"  Target file: {shortcuts_path}"
+        mode_label_map = {
+            IMPORT_MODE_INDIRECT: f"Epic (Indirect) via {os.path.basename(epic_exe) if epic_exe else 'EpicGamesLauncher.exe'}",
+            IMPORT_MODE_DIRECT: "Epic (Direct) via each game's executable",
+            IMPORT_MODE_STREAM: f"Epic (Launcher) via {os.path.basename(python_exe)} -> {os.path.basename(stream_script)}",
+        }
+        mode_short_map = {
+            IMPORT_MODE_INDIRECT: "Epic (Indirect)",
+            IMPORT_MODE_DIRECT: "Epic (Direct)",
+            IMPORT_MODE_STREAM: "Epic (Launcher)",
+        }
+        existing_action = f"update to {mode_short_map[import_mode]}" if update_existing else "skip"
+
+        confirm_lines = [
+            f"Import {len(selected_games)} selected Epic game(s) into Steam?\n",
+            f"  Launch Mode: {mode_label_map[import_mode]}",
+            f"  New shortcuts to add: {new_count}",
+            f"  Already in Steam (will {existing_action}): {existing_count}",
+        ]
+        if import_mode == IMPORT_MODE_DIRECT and uninstalled_count > 0:
+            uninst_action = "fall back to Epic (Indirect)" if fallback_to_indirect else "skip (no local executable)"
+            confirm_lines.append(f"  Uninstalled games ({uninstalled_count}): will {uninst_action}")
+        if needs_epic_exe:
+            confirm_lines.append(f"  Epic Launcher Exe: {epic_exe}")
+        confirm_lines.extend(
+            [
+                f"  Steam Tag: {steam_tag or '(none)'}",
+                f"  Copy cached cover art to Steam grid: {'Yes' if import_art else 'No'}",
+                f"  Target file: {shortcuts_path}",
+            ]
         )
-        if wx.MessageBox(confirm_msg, "Confirm Import", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
+        if wx.MessageBox("\n".join(confirm_lines), "Confirm Import", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
             return
 
-        epic_start_dir = os.path.dirname(epic_exe)
-        if not epic_start_dir.endswith(os.sep):
+        epic_start_dir = os.path.dirname(epic_exe) if epic_exe else ""
+        if epic_start_dir and not epic_start_dir.endswith(os.sep):
             epic_start_dir += os.sep
+        stream_start_dir = os.path.dirname(stream_script) if stream_script else ""
+        if stream_start_dir and not stream_start_dir.endswith(os.sep):
+            stream_start_dir += os.sep
         grid_dir = self._current_grid_dir()
 
         # Reload fresh shortcuts from disk right before mutating
@@ -1036,6 +1246,8 @@ class SteamGameImporterFrame(wx.Frame):
         added = 0
         updated = 0
         skipped = 0
+        skipped_no_exe = 0
+        fallback_indirect_count = 0
         art_copied = 0
         cancelled = False
 
@@ -1054,7 +1266,44 @@ class SteamGameImporterFrame(wx.Frame):
 
                 self.progressBar.SetContext(f"Importing: {game.title}")
                 launch_uri = game.build_launch_uri(silent=silent_launch, template=uri_template)
-                icon_path = game.best_icon_path
+
+                if import_mode == IMPORT_MODE_DIRECT:
+                    if game.full_exe_path:
+                        target_exe = game.full_exe_path
+                        target_start_dir = os.path.dirname(game.full_exe_path)
+                        if target_start_dir and not target_start_dir.endswith(os.sep):
+                            target_start_dir += os.sep
+                        launch_options = game.launch_command
+                        icon_path = game.full_exe_path
+                    elif fallback_to_indirect:
+                        target_exe = epic_exe
+                        target_start_dir = epic_start_dir
+                        launch_options = launch_uri
+                        icon_path = game.best_icon_path
+                        fallback_indirect_count += 1
+                    else:
+                        skipped_no_exe += 1
+                        self.progressBar.SetValue(idx, checkDelta=False)
+                        continue
+                elif import_mode == IMPORT_MODE_STREAM:
+                    target_exe = python_exe
+                    target_start_dir = stream_start_dir
+                    launch_options = build_stream_launch_options(
+                        launcher_script=stream_script,
+                        epic_launcher_exe=epic_exe,
+                        game=game,
+                        launch_uri=launch_uri,
+                        epic_data_dir=eglv2_dir,
+                        legacy_manifests_dir=legacy_dir,
+                    )
+                    icon_path = game.best_icon_path
+                else:
+                    # IMPORT_MODE_INDIRECT
+                    target_exe = epic_exe
+                    target_start_dir = epic_start_dir
+                    launch_options = launch_uri
+                    icon_path = game.best_icon_path
+
                 match = find_matching_steam_shortcut(game, shortcuts)
 
                 if match is not None:
@@ -1063,9 +1312,9 @@ class SteamGameImporterFrame(wx.Frame):
                     else:
                         _, sc = match
                         sc.set_str("appname", game.title)
-                        sc.set_str("exe", quote_steam_path(epic_exe))
-                        sc.set_str("StartDir", quote_steam_path(epic_start_dir))
-                        sc.set_str("LaunchOptions", launch_uri)
+                        sc.set_str("exe", quote_steam_path(target_exe))
+                        sc.set_str("StartDir", quote_steam_path(target_start_dir))
+                        sc.set_str("LaunchOptions", launch_options)
                         if icon_path:
                             sc.set_str("icon", icon_path)
                         if steam_tag:
@@ -1087,9 +1336,9 @@ class SteamGameImporterFrame(wx.Frame):
                 else:
                     sc = create_steam_shortcut(
                         appname=game.title,
-                        exe=epic_exe,
-                        start_dir=epic_start_dir,
-                        launch_options=launch_uri,
+                        exe=target_exe,
+                        start_dir=target_start_dir,
+                        launch_options=launch_options,
                         icon=icon_path,
                         tags=[steam_tag] if steam_tag else [],
                         index_key=str(len(shortcuts)),
@@ -1117,10 +1366,16 @@ class SteamGameImporterFrame(wx.Frame):
             return
 
         if added == 0 and updated == 0:
+            reason_parts = []
+            if skipped:
+                reason_parts.append(f"{skipped} already in Steam")
+            if skipped_no_exe:
+                reason_parts.append(f"{skipped_no_exe} uninstalled with no local executable")
+            reason_text = ", ".join(reason_parts) or "no eligible games"
             wx.MessageBox(
-                f"No changes needed ({skipped} selected game(s) were already in Steam).\n\n"
+                f"No changes needed ({reason_text}).\n\n"
                 "Tip: Enable 'Update Existing Matching Steam Shortcuts' in Configuration if you want "
-                "to convert older shortcuts to the new Epic Launcher indirect launch format.",
+                "to switch existing Steam shortcuts to another launch mode.",
                 "Nothing to Import",
                 wx.OK | wx.ICON_INFORMATION,
                 self,
@@ -1141,10 +1396,15 @@ class SteamGameImporterFrame(wx.Frame):
         self.RefreshAll()
 
         summary_lines = [
+            f"Mode: {mode_short_map[import_mode]}",
             f"Added: {added}",
             f"Updated: {updated}",
             f"Skipped (already in Steam): {skipped}",
         ]
+        if skipped_no_exe:
+            summary_lines.append(f"Skipped (not installed / no executable): {skipped_no_exe}")
+        if fallback_indirect_count:
+            summary_lines.append(f"Fell back to Epic (Indirect) for uninstalled games: {fallback_indirect_count}")
         if import_art:
             summary_lines.append(f"Grid cover images copied: {art_copied}")
         if backup_path:
@@ -1324,6 +1584,8 @@ class SteamGameImporterFrame(wx.Frame):
         dlg.AddConfigItem("Paths", "Epic Launcher Executable:", self.cfgEpicLauncherExe)
         dlg.AddConfigItem("Paths", "Epic Launcher v2 Data Dir:", self.cfgEpicDataDir)
         dlg.AddConfigItem("Paths", "Epic Legacy Manifests Dir:", self.cfgEpicLegacyDir)
+        dlg.AddConfigItem("Paths", "Python Executable (Streaming):", self.cfgPythonExe)
+        dlg.AddConfigItem("Paths", "EpicGameLauncher.py Script:", self.cfgStreamLauncherScript)
 
         # Import Options tab
         dlg.AddConfigItem("Import Options", "Steam Collection / Tag:", self.cfgSteamTag)

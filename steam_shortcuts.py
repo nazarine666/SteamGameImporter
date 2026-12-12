@@ -140,13 +140,20 @@ class SteamShortcut:
     def launch_type(self) -> str:
         exe_l = self.exe.lower()
         opts_l = self.launch_options.lower()
+        if "epicgamelauncher.py" in opts_l or "epicgamelauncher.py" in exe_l:
+            return "Epic (Launcher)"
         if "com.epicgames.launcher://" in opts_l or "com.epicgames.launcher://" in exe_l:
             if "powershell.exe" in exe_l:
                 return "Epic (PowerShell)"
             return "Epic (Indirect)"
         if "epicgameslauncher.exe" in exe_l:
             return "Epic (Indirect)"
-        if "epicgames" in exe_l or "-epicportal" in exe_l or "-epicportal" in opts_l:
+        if (
+            "epicgames" in exe_l
+            or "-epicportal" in exe_l
+            or "-epicportal" in opts_l
+            or any("epic" in t.lower() for t in self.tags)
+        ):
             return "Epic (Direct)"
         if "origin://" in opts_l:
             return "Origin"
@@ -517,7 +524,16 @@ def is_steam_running() -> bool:
             ("szExeFile", ctypes.c_wchar * 260),
         ]
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = ctypes.c_bool
+    kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = ctypes.c_bool
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+
     snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot in (0, -1, ctypes.c_void_p(-1).value):
         return False
