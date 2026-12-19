@@ -7,6 +7,8 @@
 # Allow .gitignore and Python scripts
 !.gitignore
 !*.py
+!LICENSE
+!README.md
 
 # Explicitly exclude XML configuration files, VS Code settings, and Python caches
 *.xml
