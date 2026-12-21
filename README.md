@@ -1,16 +1,18 @@
 # SteamGameImporter
 
-A Windows desktop utility built with **wxPython** that scans your Epic Games library (both installed and uninstalled owned games) and imports selected titles into Steam as non-Steam shortcuts (`shortcuts.vdf`).
+A Windows desktop utility built with **wxPython** that scans your **Epic Games** and **Ubisoft Connect** libraries and imports selected titles into Steam as non-Steam shortcuts (`shortcuts.vdf`).
 
 ## What It Does
 
-- **Side-by-Side Library View:** Displays your current Steam non-Steam shortcuts alongside your Epic Games library (read from Epic Games Launcher v2 local cache, with legacy v1 `*.item` manifest fallback).
-- **Selective Import & Filtering:** Check all or any subset of Epic games to import, with search, column sorting, duplicate detection against existing Steam shortcuts, and persistent filters (hide DLC/extras, hide already imported, installed only).
+- **Multi-Store Support:** Switch between **Epic Games** and **Ubisoft Connect** from the toolbar to browse and import games from either store.
+  - **Epic Games:** Reads your full owned library (installed and uninstalled) from Epic Games Launcher v2 local cache, with legacy v1 `*.item` manifest fallback.
+  - **Ubisoft Connect:** Discovers installed games from Windows Registry (`Ubisoft\Launcher\Installs` and `Uninstall\Uplay Install <id>`), plus legacy unencrypted `configurations` caches, optional `.url` shortcut folders, and Ubisoft Connect's local IndexedDB cache.
+- **Side-by-Side Library View:** Displays your current Steam non-Steam shortcuts alongside the selected store's library, with search, column sorting, duplicate detection, and persistent filters (hide DLC/extras, hide already imported, installed only).
 - **Three Launch Modes** (selectable via radio dialog before importing):
-  1. **Indirect (`Epic (Indirect)`)** — Launches via `EpicGamesLauncher.exe` with Epic's `com.epicgames.launcher://apps/...` URI so games can be installed and launched on demand.
-  2. **Direct (`Epic (Direct)`)** *(default)* — Identifies each installed game's executable (and any Epic launch arguments) and links to it directly, with an optional fallback to Indirect launch for uninstalled games.
-  3. **Stream (`Epic (Launcher)`)** — Launches via the included [EpicGameLauncher.py](EpicGameLauncher.py) wrapper, which invokes Epic's indirect launch and monitors processes launched from the game's installation directory until the game exits so Steam Streaming / Remote Play stays active for the full session.
-- **Cover Art & Safety:** Optionally copies locally cached Epic cover art into Steam's `userdata/<id>/config/grid` folder, warns if Steam is currently running, and automatically creates timestamped backups of `shortcuts.vdf` (with a built-in restore option).
+  1. **Indirect (`Epic (Indirect)` / `Ubisoft (Indirect)`)** — Launches via `EpicGamesLauncher.exe` (`com.epicgames.launcher://apps/...`) or `UbisoftConnect.exe` (`uplay://launch/<game_id>/0`) so games can be installed and launched on demand.
+  2. **Direct (`Epic (Direct)` / `Ubisoft (Direct)`)** *(default)* — Identifies each installed game's executable (and any store launch arguments) and links to it directly, with an optional fallback to Indirect launch for uninstalled games.
+  3. **Stream (`Epic (Launcher)` / `Ubisoft (Launcher)`)** — Launches via [EpicGameLauncher.py](EpicGameLauncher.py) or [UbisoftGameLauncher.py](UbisoftGameLauncher.py), which invoke the store's indirect launch and monitor processes launched from the game's installation directory until the game exits so Steam Streaming / Remote Play stays active for the full session.
+- **Cover Art & Safety:** Optionally copies locally cached cover art into Steam's `userdata/<id>/config/grid` folder, warns if Steam is currently running, and automatically creates timestamped backups of `shortcuts.vdf` (with a built-in restore option).
 
 ## Requirements
 
@@ -18,7 +20,7 @@ A Windows desktop utility built with **wxPython** that scans your Epic Games lib
 - **Common support library:** [https://github.com/nazarine666/Common](https://github.com/nazarine666/Common) (used for `ConfigFile`, `ConfigItem`, `ConfigBookDialog`, and `ExtendedDialogs`)
 - **wxPython** (`pip install wxpython`)
 
-> **Note:** You do **not** need to install any of the other optional `pip` dependencies listed in `Common` (`requests`, `beautifulsoup4`, `numpy`, `lz4`, or `unrar.exe`). Only `wxpython` is required; all Steam VDF parsing, Epic library scanning, and Windows process monitoring use the Python standard library.
+> **Note:** You do **not** need to install any of the other optional `pip` dependencies listed in `Common` (`requests`, `beautifulsoup4`, `numpy`, `lz4`, or `unrar.exe`). Only `wxpython` is required; all Steam VDF parsing, store library scanning, and Windows process monitoring use the Python standard library.
 
 ## Installation
 
@@ -56,15 +58,18 @@ Run the application from the repository folder:
 python SteamGameImporter.py
 ```
 
-- Paths for Steam, your Steam account, `EpicGamesLauncher.exe`, Epic Launcher v2 data, Python (`pythonw.exe`), and `EpicGameLauncher.py` are auto-detected on first run and saved in `SteamGameImporter.xml`. You can adjust them anytime via **Configuration...** (`Ctrl+,`).
+- Paths for Steam, your Steam account, `EpicGamesLauncher.exe`, Epic Launcher v2 data, `UbisoftConnect.exe`, Ubisoft Connect data, Python (`pythonw.exe`), `EpicGameLauncher.py`, and `UbisoftGameLauncher.py` are auto-detected on first run and saved in `SteamGameImporter.xml`. You can adjust them anytime via **Configuration...** (`Ctrl+,`).
+- **Ubisoft Connect note:** Newer Ubisoft Connect versions encrypt their local `configurations.vdat` cache. Installed Ubisoft games are detected automatically with their numeric Uplay Game ID from Windows Registry; for uninstalled games discovered from Ubisoft Connect's UI cache, you can supply the numeric Game ID via **Set Game ID...** (saved in `SteamGameImporter.xml`) or point **Ubisoft .url Shortcuts Dir** at a folder of Ubisoft desktop `.url` shortcuts.
 - **Tip:** Close Steam before importing (or restart Steam afterward) so Steam loads the updated `shortcuts.vdf` and does not overwrite your changes on exit.
 
 ## Project Files
 
 - `SteamGameImporter.py` — Main wxPython GUI application and configuration management.
 - `epic_library.py` — Epic Games Launcher v2 / legacy manifest scanner, indirect URI builder, and Steam shortcut matcher.
+- `ubisoft_library.py` — Ubisoft Connect scanner (Registry, legacy configurations, `.url` shortcuts, IndexedDB cache), indirect URI builder, and Steam shortcut matcher.
 - `steam_shortcuts.py` — Pure-Python binary VDF (`shortcuts.vdf`) reader/writer, Steam account discovery, backup helper, and Steam grid cover art copier.
-- `EpicGameLauncher.py` — Standalone generic launcher wrapper for Steam Streaming (`Epic (Launcher)` mode) that tracks processes in the game's installation directory and exits when the game closes.
+- `EpicGameLauncher.py` — Standalone generic launcher wrapper for Epic Games Steam Streaming (`Epic (Launcher)` mode).
+- `UbisoftGameLauncher.py` — Standalone generic launcher wrapper for Ubisoft Connect Steam Streaming (`Ubisoft (Launcher)` mode).
 
 ## License
 

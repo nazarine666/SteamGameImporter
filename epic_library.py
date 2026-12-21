@@ -558,9 +558,12 @@ def find_matching_steam_shortcut(
             if sc_icon and os.path.normcase(os.path.normpath(sc_icon)) == norm_game_exe:
                 return idx, sc
 
-    # Pass 3: normalized title match
+    # Pass 3: normalized title match (skip shortcuts explicitly belonging to another store)
     if norm_game_title:
         for idx, sc in enumerate(shortcuts):
+            lt = sc.launch_type
+            if lt.startswith("Ubisoft ") or lt == "Origin":
+                continue
             if normalize_title(sc.appname) == norm_game_title:
                 return idx, sc
 

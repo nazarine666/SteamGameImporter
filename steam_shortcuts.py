@@ -140,21 +140,36 @@ class SteamShortcut:
     def launch_type(self) -> str:
         exe_l = self.exe.lower()
         opts_l = self.launch_options.lower()
+        tags_l = [t.lower() for t in self.tags]
+
         if "epicgamelauncher.py" in opts_l or "epicgamelauncher.py" in exe_l:
             return "Epic (Launcher)"
+        if "ubisoftgamelauncher.py" in opts_l or "ubisoftgamelauncher.py" in exe_l:
+            return "Ubisoft (Launcher)"
+
         if "com.epicgames.launcher://" in opts_l or "com.epicgames.launcher://" in exe_l:
             if "powershell.exe" in exe_l:
                 return "Epic (PowerShell)"
             return "Epic (Indirect)"
         if "epicgameslauncher.exe" in exe_l:
             return "Epic (Indirect)"
+
+        if "uplay://" in opts_l or "uplay://" in exe_l:
+            return "Ubisoft (Indirect)"
+        if any(name in exe_l for name in ("ubisoftconnect.exe", "upc.exe", "uplay.exe")):
+            return "Ubisoft (Indirect)"
+
         if (
             "epicgames" in exe_l
             or "-epicportal" in exe_l
             or "-epicportal" in opts_l
-            or any("epic" in t.lower() for t in self.tags)
+            or any("epic" in t for t in tags_l)
         ):
             return "Epic (Direct)"
+
+        if "ubisoft" in exe_l or any(("ubisoft" in t or "uplay" in t) for t in tags_l):
+            return "Ubisoft (Direct)"
+
         if "origin://" in opts_l:
             return "Origin"
         return "External"

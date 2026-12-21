@@ -1,7 +1,7 @@
 """
-SteamGameImporter - wxPython utility to scan an Epic Games library and import
-selected games into Steam as non-Steam shortcuts using indirect Epic Launcher URIs
-for install-on-demand support.
+SteamGameImporter - wxPython utility to scan Epic Games and Ubisoft Connect libraries
+and import selected games into Steam as non-Steam shortcuts using Direct, Indirect,
+or Streaming Launcher modes.
 
 Uses ConfigFile, ConfigItem, ConfigBookDialog, and ExtendedDialogs for configuration
 and UI persistence.
@@ -13,7 +13,7 @@ import glob
 import os
 import shutil
 import subprocess
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import wx
 
@@ -32,6 +32,7 @@ from epic_library import (
     detect_python_executable,
     detect_stream_launcher_script,
     find_matching_steam_shortcut,
+    normalize_title,
     scan_epic_library,
 )
 from steam_shortcuts import (
@@ -48,58 +49,98 @@ from steam_shortcuts import (
     quote_steam_path,
     save_shortcuts,
 )
+from ubisoft_library import (
+    DEFAULT_UBISOFT_URI_TEMPLATE,
+    UbisoftGame,
+    build_ubisoft_stream_launch_options,
+    detect_ubisoft_data_dir,
+    detect_ubisoft_install_dir,
+    detect_ubisoft_launcher_exe,
+    detect_ubisoft_stream_launcher_script,
+    find_matching_ubisoft_shortcut,
+    scan_ubisoft_library,
+)
 
 
-APP_TITLE = "Steam Game Importer (Epic Games -> Steam)"
+APP_TITLE = "Steam Game Importer"
+
+STORE_EPIC = "Epic Games"
+STORE_UBISOFT = "Ubisoft Connect"
+STORES = [STORE_EPIC, STORE_UBISOFT]
 
 IMPORT_MODE_INDIRECT = 0
 IMPORT_MODE_DIRECT = 1
 IMPORT_MODE_STREAM = 2
 
+StoreGame = Union[EpicGame, UbisoftGame]
+
 
 class ImportModeDialog(wx.Dialog):
-    """Radio-box dialog for selecting the Epic Games import launch mode (defaults to Direct)."""
-
-    MODE_CHOICES = [
-        "Indirect — Launch via Epic Games Launcher  [Epic (Indirect)]",
-        "Direct — Launch the game executable directly  [Epic (Direct)]",
-        "Stream — Launch via EpicGameLauncher.py for Steam Streaming  [Epic (Launcher)]",
-    ]
-
-    MODE_DESCRIPTIONS = {
-        IMPORT_MODE_INDIRECT: (
-            "Launches EpicGamesLauncher.exe with the game's indirect URI "
-            "(com.epicgames.launcher://apps/...). Supports install on demand."
-        ),
-        IMPORT_MODE_DIRECT: (
-            "Identifies each installed game's executable and uses it directly as the "
-            "Steam shortcut target (plus any launch arguments from Epic)."
-        ),
-        IMPORT_MODE_STREAM: (
-            "Launches EpicGameLauncher.py, which triggers Epic's indirect launch and "
-            "monitors processes from the game's installation directory until the game "
-            "exits so Steam Streaming stays active."
-        ),
-    }
+    """Radio-box dialog for selecting the import launch mode (defaults to Direct)."""
 
     def __init__(
         self,
         parent: wx.Window,
+        store_name: str,
         total_selected: int,
         installed_with_exe: int,
         default_mode: int = IMPORT_MODE_DIRECT,
     ):
         style = wx.DEFAULT_DIALOG_STYLE
-        super().__init__(parent, wx.ID_ANY, title="Select Epic Import Mode", style=style)
+        super().__init__(parent, wx.ID_ANY, title=f"Select {store_name} Import Mode", style=style)
 
+        self.store_name = store_name
         self.uninstalled_count = max(0, total_selected - installed_with_exe)
+
+        if store_name == STORE_UBISOFT:
+            self._mode_choices = [
+                "Indirect — Launch via Ubisoft Connect  [Ubisoft (Indirect)]",
+                "Direct — Launch the game executable directly  [Ubisoft (Direct)]",
+                "Stream — Launch via UbisoftGameLauncher.py for Steam Streaming  [Ubisoft (Launcher)]",
+            ]
+            self._mode_descriptions = {
+                IMPORT_MODE_INDIRECT: (
+                    "Launches UbisoftConnect.exe with the game's indirect URI "
+                    "(uplay://launch/<game_id>/0). Supports install on demand."
+                ),
+                IMPORT_MODE_DIRECT: (
+                    "Identifies each installed game's executable and uses it directly as the "
+                    "Steam shortcut target (plus any launch arguments)."
+                ),
+                IMPORT_MODE_STREAM: (
+                    "Launches UbisoftGameLauncher.py, which triggers Ubisoft Connect's indirect "
+                    "launch and monitors processes from the game's installation directory until "
+                    "the game exits so Steam Streaming stays active."
+                ),
+            }
+        else:
+            self._mode_choices = [
+                "Indirect — Launch via Epic Games Launcher  [Epic (Indirect)]",
+                "Direct — Launch the game executable directly  [Epic (Direct)]",
+                "Stream — Launch via EpicGameLauncher.py for Steam Streaming  [Epic (Launcher)]",
+            ]
+            self._mode_descriptions = {
+                IMPORT_MODE_INDIRECT: (
+                    "Launches EpicGamesLauncher.exe with the game's indirect URI "
+                    "(com.epicgames.launcher://apps/...). Supports install on demand."
+                ),
+                IMPORT_MODE_DIRECT: (
+                    "Identifies each installed game's executable and uses it directly as the "
+                    "Steam shortcut target (plus any launch arguments from Epic)."
+                ),
+                IMPORT_MODE_STREAM: (
+                    "Launches EpicGameLauncher.py, which triggers Epic's indirect launch and "
+                    "monitors processes from the game's installation directory until the game "
+                    "exits so Steam Streaming stays active."
+                ),
+            }
 
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
         summary = wx.StaticText(
             self,
             label=(
-                f"Choose how to import {total_selected} selected Epic game(s) into Steam "
+                f"Choose how to import {total_selected} selected {store_name} game(s) into Steam "
                 f"({installed_with_exe} with local executable, {self.uninstalled_count} uninstalled):"
             ),
         )
@@ -107,8 +148,8 @@ class ImportModeDialog(wx.Dialog):
 
         self.radioBox = wx.RadioBox(
             self,
-            label="Epic Import Option",
-            choices=self.MODE_CHOICES,
+            label=f"{store_name} Import Option",
+            choices=self._mode_choices,
             majorDimension=1,
             style=wx.RA_SPECIFY_COLS,
         )
@@ -117,7 +158,7 @@ class ImportModeDialog(wx.Dialog):
         main_sizer.Add(self.radioBox, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
 
         self.lblDescription = wx.StaticText(self, label="")
-        self.lblDescription.Wrap(520)
+        self.lblDescription.Wrap(540)
         main_sizer.Add(self.lblDescription, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
 
         self.chkFallbackIndirect = wx.CheckBox(
@@ -152,8 +193,8 @@ class ImportModeDialog(wx.Dialog):
 
     def _update_mode_ui(self) -> None:
         mode = self.GetSelectedMode()
-        self.lblDescription.SetLabel(self.MODE_DESCRIPTIONS.get(mode, ""))
-        self.lblDescription.Wrap(520)
+        self.lblDescription.SetLabel(self._mode_descriptions.get(mode, ""))
+        self.lblDescription.Wrap(540)
         self.chkFallbackIndirect.Enable(mode == IMPORT_MODE_DIRECT and self.uninstalled_count > 0)
 
     def GetSelectedMode(self) -> int:
@@ -164,11 +205,11 @@ class ImportModeDialog(wx.Dialog):
 
 
 class ShortcutDetailsDialog(wx.Dialog):
-    """Read-only modal dialog showing full properties of a Steam shortcut or Epic game."""
+    """Read-only modal dialog showing full properties of a Steam shortcut or store game."""
 
     def __init__(self, parent: wx.Window, title: str, fields: List[Tuple[str, str]]):
         style = wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER
-        super().__init__(parent, wx.ID_ANY, title=title, style=style, size=(720, 420))
+        super().__init__(parent, wx.ID_ANY, title=title, style=style, size=(720, 440))
 
         main_sizer = wx.BoxSizer(wx.VERTICAL)
         grid_panel = ExtendedDialogs.LabelledCtrlGrid(self)
@@ -193,7 +234,7 @@ class ShortcutDetailsDialog(wx.Dialog):
 
 class SteamGameImporterFrame(wx.Frame):
     def __init__(self):
-        super().__init__(None, wx.ID_ANY, APP_TITLE, size=(1260, 760))
+        super().__init__(None, wx.ID_ANY, APP_TITLE, size=(1280, 760))
 
         # Configuration backed by ConfigFile (auto-commits to SteamGameImporter.xml)
         self.config = ConfigFile.ConfigFile()
@@ -204,16 +245,16 @@ class SteamGameImporterFrame(wx.Frame):
         self.steam_shortcuts: List[SteamShortcut] = []
         self.filtered_steam_indices: List[int] = []
 
-        self.epic_games: List[EpicGame] = []
-        self.filtered_epic_games: List[EpicGame] = []
-        self.epic_match_map: Dict[str, Tuple[int, SteamShortcut]] = {}
-        self.checked_epic_keys: Set[str] = set()
+        self.store_games: List[StoreGame] = []
+        self.filtered_store_games: List[StoreGame] = []
+        self.store_match_map: Dict[str, Tuple[int, SteamShortcut]] = {}
+        self.checked_store_keys: Set[str] = set()
 
         self.steam_sort_col: int = 0
         self.steam_sort_asc: bool = True
-        self.epic_sort_col: int = 0
-        self.epic_sort_asc: bool = True
-        self._populating_epic_list: bool = False
+        self.store_sort_col: int = 0
+        self.store_sort_asc: bool = True
+        self._populating_store_list: bool = False
 
         # Build UI
         self._build_menu_bar()
@@ -226,19 +267,35 @@ class SteamGameImporterFrame(wx.Frame):
         wx.CallAfter(self.RefreshAll)
 
     # ------------------------------------------------------------------
+    # Active Store Helpers
+    # ------------------------------------------------------------------
+    @property
+    def active_store(self) -> str:
+        val = (self.cfgSelectedStore.ReadStringValue() or STORE_EPIC).strip()
+        return val if val in STORES else STORE_EPIC
+
+    def _is_ubisoft(self) -> bool:
+        return self.active_store == STORE_UBISOFT
+
+    # ------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------
     def _init_config_items(self) -> None:
         default_steam_path = detect_steam_path()
         default_accounts = discover_steam_accounts(default_steam_path)
         default_account_id = default_accounts[0].account_id if default_accounts else ""
+
         default_epic_exe = detect_epic_launcher_exe()
         default_eglv2_dir = detect_eglv2_data_dir()
         default_legacy_dir = detect_legacy_manifests_dir()
         default_python_exe = detect_python_executable(prefer_windowless=True)
-        default_stream_script = detect_stream_launcher_script()
+        default_epic_stream_script = detect_stream_launcher_script()
 
-        # Paths
+        default_ubi_exe = detect_ubisoft_launcher_exe()
+        default_ubi_data_dir = detect_ubisoft_data_dir()
+        default_ubi_stream_script = detect_ubisoft_stream_launcher_script()
+
+        # Steam & general paths
         self.cfgSteamPath = ConfigItem.ConfigItem(
             self.config,
             "/Paths/SteamPath",
@@ -253,6 +310,15 @@ class SteamGameImporterFrame(wx.Frame):
             defaultValue=default_account_id,
             variableType=ConfigItem.TYPE_STRING,
         )
+        self.cfgPythonExe = ConfigItem.ConfigItem(
+            self.config,
+            "/Paths/PythonExecutable",
+            "Python Executable (for Streaming)",
+            defaultValue=default_python_exe,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+
+        # Epic Games paths & options (XML keys kept backwards-compatible)
         self.cfgEpicLauncherExe = ConfigItem.ConfigItem(
             self.config,
             "/Paths/EpicLauncherExe",
@@ -274,26 +340,17 @@ class SteamGameImporterFrame(wx.Frame):
             defaultValue=default_legacy_dir,
             variableType=ConfigItem.TYPE_DIRECTORY,
         )
-        self.cfgPythonExe = ConfigItem.ConfigItem(
-            self.config,
-            "/Paths/PythonExecutable",
-            "Python Executable (for Streaming)",
-            defaultValue=default_python_exe,
-            variableType=ConfigItem.TYPE_FILE,
-        )
         self.cfgStreamLauncherScript = ConfigItem.ConfigItem(
             self.config,
             "/Paths/StreamLauncherScript",
             "EpicGameLauncher.py Script",
-            defaultValue=default_stream_script,
+            defaultValue=default_epic_stream_script,
             variableType=ConfigItem.TYPE_FILE,
         )
-
-        # Import options
         self.cfgSteamTag = ConfigItem.ConfigItem(
             self.config,
             "/Import/SteamTag",
-            "Steam Collection / Tag",
+            "Epic Steam Collection / Tag",
             defaultValue="Epic Games",
             variableType=ConfigItem.TYPE_STRING,
         )
@@ -307,14 +364,60 @@ class SteamGameImporterFrame(wx.Frame):
         self.cfgLaunchUriTemplate = ConfigItem.ConfigItem(
             self.config,
             "/Import/LaunchUriTemplate",
-            "Indirect Launch URI Template",
+            "Epic Indirect Launch URI Template",
             defaultValue=DEFAULT_LAUNCH_URI_TEMPLATE,
             variableType=ConfigItem.TYPE_STRING,
         )
+
+        # Ubisoft Connect paths & options
+        self.cfgUbisoftLauncherExe = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/LauncherExe",
+            "Ubisoft Connect Exe",
+            defaultValue=default_ubi_exe,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+        self.cfgUbisoftDataDir = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/DataDir",
+            "Ubisoft Connect Data Dir",
+            defaultValue=default_ubi_data_dir,
+            variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgUbisoftShortcutsDir = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/ShortcutsDir",
+            "Ubisoft .url Shortcuts Dir (Optional)",
+            defaultValue="",
+            variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgUbisoftStreamScript = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/StreamLauncherScript",
+            "UbisoftGameLauncher.py Script",
+            defaultValue=default_ubi_stream_script,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+        self.cfgUbisoftSteamTag = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/SteamTag",
+            "Ubisoft Steam Collection / Tag",
+            defaultValue="Ubisoft Connect",
+            variableType=ConfigItem.TYPE_STRING,
+        )
+        self.cfgUbisoftLaunchUriTemplate = ConfigItem.ConfigItem(
+            self.config,
+            "/Ubisoft/LaunchUriTemplate",
+            "Ubisoft Indirect Launch URI Template",
+            defaultValue=DEFAULT_UBISOFT_URI_TEMPLATE,
+            variableType=ConfigItem.TYPE_STRING,
+        )
+
+        # Shared import options
         self.cfgImportCoverArt = ConfigItem.ConfigItem(
             self.config,
             "/Import/ImportCoverArt",
-            "Copy Cached Epic Cover Art to Steam Grid",
+            "Copy Cached Cover Art to Steam Grid",
             defaultValue=True,
             variableType=ConfigItem.TYPE_BOOLEAN,
         )
@@ -357,6 +460,13 @@ class SteamGameImporterFrame(wx.Frame):
         )
 
         # UI state
+        self.cfgSelectedStore = ConfigItem.ConfigItem(
+            self.config,
+            "/UI/SelectedStore",
+            "Selected Store",
+            defaultValue=STORE_EPIC,
+            variableType=ConfigItem.TYPE_STRING,
+        )
         self.cfgSplitterPos = ConfigItem.ConfigItem(
             self.config,
             "/UI/SplitterPos",
@@ -365,10 +475,36 @@ class SteamGameImporterFrame(wx.Frame):
             variableType=ConfigItem.TYPE_INTEGER,
         )
 
+    def _load_custom_ubisoft_game_ids(self) -> Dict[str, str]:
+        """Read saved custom Ubisoft numeric game IDs from ConfigFile."""
+        raw_map = self.config.ReadArrayWithTags("/UbisoftGameIds")
+        result: Dict[str, str] = {}
+        for k, v in raw_map.items():
+            if v and str(v).strip().isdigit():
+                result[k] = str(v).strip()
+        return result
+
+    def _save_custom_ubisoft_game_id(self, game: UbisoftGame, numeric_id: str) -> None:
+        gid = numeric_id.strip()
+        if not gid.isdigit():
+            return
+        if game.space_id:
+            tag = self.config.SafeTag(game.space_id)
+            self.config.WriteStringValue(f"/UbisoftGameIds/{tag}", gid)
+        norm_title = normalize_title(game.title)
+        if norm_title:
+            tag = self.config.SafeTag(norm_title)
+            self.config.WriteStringValue(f"/UbisoftGameIds/{tag}", gid)
+
+    def _resolve_custom_ubisoft_ids_lookup(self) -> Dict[str, str]:
+        """Map both raw SafeTag keys and normalized keys back for scan_ubisoft_library."""
+        raw_map = self._load_custom_ubisoft_game_ids()
+        return raw_map
+
     def _restore_window_geometry(self) -> None:
         x = self.config.ReadIntegerValue("/UI/WindowX", default=None, readOnly=True)
         y = self.config.ReadIntegerValue("/UI/WindowY", default=None, readOnly=True)
-        w = self.config.ReadIntegerValue("/UI/WindowWidth", default=1260, readOnly=True)
+        w = self.config.ReadIntegerValue("/UI/WindowWidth", default=1280, readOnly=True)
         h = self.config.ReadIntegerValue("/UI/WindowHeight", default=760, readOnly=True)
         maximized = self.config.ReadBooleanValue("/UI/WindowMaximized", default=False, readOnly=True)
 
@@ -376,7 +512,6 @@ class SteamGameImporterFrame(wx.Frame):
             self.SetSize(wx.Size(w, h))
 
         if x is not None and y is not None:
-            # Ensure saved position is visible on at least one active display
             if wx.Display.GetFromPoint(wx.Point(x + 40, y + 40)) != wx.NOT_FOUND:
                 self.SetPosition(wx.Point(x, y))
             else:
@@ -406,7 +541,7 @@ class SteamGameImporterFrame(wx.Frame):
 
         # File menu
         file_menu = wx.Menu()
-        mi_refresh = file_menu.Append(wx.ID_REFRESH, "&Rescan Libraries\tF5", "Rescan Steam and Epic libraries")
+        mi_refresh = file_menu.Append(wx.ID_REFRESH, "&Rescan Libraries\tF5", "Rescan Steam and store libraries")
         mi_settings = file_menu.Append(wx.ID_PREFERENCES, "&Configuration...\tCtrl+,", "Open Configuration Dialog")
         file_menu.AppendSeparator()
         mi_open_folder = file_menu.Append(wx.ID_ANY, "Open Steam &Config Folder", "Open Steam userdata config folder")
@@ -416,7 +551,7 @@ class SteamGameImporterFrame(wx.Frame):
 
         # Selection menu
         sel_menu = wx.Menu()
-        mi_sel_all = sel_menu.Append(wx.ID_ANY, "Select &All Visible Epic Games\tCtrl+A")
+        mi_sel_all = sel_menu.Append(wx.ID_ANY, "Select &All Visible Games\tCtrl+A")
         mi_sel_unimported = sel_menu.Append(wx.ID_ANY, "Select All &Not Yet in Steam")
         mi_sel_installed = sel_menu.Append(wx.ID_ANY, "Select &Installed Only")
         mi_sel_none = sel_menu.Append(wx.ID_ANY, "&Clear Selection\tCtrl+D")
@@ -424,7 +559,7 @@ class SteamGameImporterFrame(wx.Frame):
 
         # Actions menu
         act_menu = wx.Menu()
-        mi_import = act_menu.Append(wx.ID_ANY, "&Import Selected Epic Games to Steam\tCtrl+I")
+        mi_import = act_menu.Append(wx.ID_ANY, "&Import Selected Games to Steam\tCtrl+I")
         mi_remove = act_menu.Append(wx.ID_ANY, "&Remove Selected Steam Shortcuts")
 
         # Help menu
@@ -443,11 +578,11 @@ class SteamGameImporterFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self.OnRestoreBackup, mi_restore_bak)
         self.Bind(wx.EVT_MENU, lambda e: self.Close(), mi_exit)
 
-        self.Bind(wx.EVT_MENU, lambda e: self.SelectAllVisibleEpic(), mi_sel_all)
-        self.Bind(wx.EVT_MENU, lambda e: self.SelectNotImportedEpic(), mi_sel_unimported)
-        self.Bind(wx.EVT_MENU, lambda e: self.SelectInstalledEpic(), mi_sel_installed)
-        self.Bind(wx.EVT_MENU, lambda e: self.ClearEpicSelection(), mi_sel_none)
-        self.Bind(wx.EVT_MENU, lambda e: self.InvertEpicSelection(), mi_sel_invert)
+        self.Bind(wx.EVT_MENU, lambda e: self.SelectAllVisibleStoreGames(), mi_sel_all)
+        self.Bind(wx.EVT_MENU, lambda e: self.SelectNotImportedStoreGames(), mi_sel_unimported)
+        self.Bind(wx.EVT_MENU, lambda e: self.SelectInstalledStoreGames(), mi_sel_installed)
+        self.Bind(wx.EVT_MENU, lambda e: self.ClearStoreSelection(), mi_sel_none)
+        self.Bind(wx.EVT_MENU, lambda e: self.InvertStoreSelection(), mi_sel_invert)
 
         self.Bind(wx.EVT_MENU, self.OnImportSelected, mi_import)
         self.Bind(wx.EVT_MENU, self.OnRemoveSteamShortcuts, mi_remove)
@@ -466,9 +601,27 @@ class SteamGameImporterFrame(wx.Frame):
             6,
         )
         self.choiceSteamAccount = wx.Choice(root_panel, choices=[])
-        self.choiceSteamAccount.SetMinSize((240, -1))
+        self.choiceSteamAccount.SetMinSize((210, -1))
         self.choiceSteamAccount.Bind(wx.EVT_CHOICE, self.OnSteamAccountChanged)
-        top_bar.Add(self.choiceSteamAccount, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+        top_bar.Add(self.choiceSteamAccount, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
+
+        top_bar.Add(
+            wx.StaticText(root_panel, label="Store:"),
+            0,
+            wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+            6,
+        )
+        self.choiceStore = ExtendedDialogs.ConfigChoice(
+            self.cfgSelectedStore,
+            root_panel,
+            choices=STORES,
+        )
+        self.choiceStore.SetMinSize((150, -1))
+        if self.choiceStore.GetSelection() == wx.NOT_FOUND:
+            self.choiceStore.SetSelection(0)
+        # ExtendedDialogs.ConfigChoice propagates EVT_CHOICE to its parent panel
+        root_panel.Bind(wx.EVT_CHOICE, self.OnStoreChanged, self.choiceStore)
+        top_bar.Add(self.choiceStore, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
 
         self.btnRescan = wx.Button(root_panel, label="Rescan Libraries")
         self.btnRescan.Bind(wx.EVT_BUTTON, lambda e: self.RefreshAll())
@@ -511,8 +664,8 @@ class SteamGameImporterFrame(wx.Frame):
         self.splitter.SetMinimumPaneSize(280)
 
         self.steamPanel = self._build_steam_panel(self.splitter)
-        self.epicPanel = self._build_epic_panel(self.splitter)
-        self.splitter.SetSubWindowsVerticalSplit(self.steamPanel, self.epicPanel)
+        self.storePanel = self._build_store_panel(self.splitter)
+        self.splitter.SetSubWindowsVerticalSplit(self.steamPanel, self.storePanel)
 
         root_sizer.Add(self.splitter, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
 
@@ -540,7 +693,6 @@ class SteamGameImporterFrame(wx.Frame):
         panel = wx.Panel(parent)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # Header
         header_row = wx.BoxSizer(wx.HORIZONTAL)
         self.lblSteamHeader = wx.StaticText(panel, label="Current Steam Imported Games (0)")
         hfont = self.lblSteamHeader.GetFont()
@@ -549,7 +701,6 @@ class SteamGameImporterFrame(wx.Frame):
         header_row.Add(self.lblSteamHeader, 1, wx.ALIGN_CENTER_VERTICAL)
         sizer.Add(header_row, 0, wx.EXPAND | wx.BOTTOM, 4)
 
-        # Search bar
         search_row = wx.BoxSizer(wx.HORIZONTAL)
         search_row.Add(wx.StaticText(panel, label="Filter:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self.txtSteamSearch = wx.SearchCtrl(panel, style=wx.TE_PROCESS_ENTER)
@@ -560,20 +711,18 @@ class SteamGameImporterFrame(wx.Frame):
         search_row.Add(self.txtSteamSearch, 1, wx.EXPAND)
         sizer.Add(search_row, 0, wx.EXPAND | wx.BOTTOM, 6)
 
-        # Steam shortcuts ListCtrl
         self.steamList = wx.ListCtrl(
             panel,
             style=wx.LC_REPORT | wx.LC_HRULES | wx.LC_VRULES,
         )
         self.steamList.InsertColumn(0, "Game Name", width=200)
-        self.steamList.InsertColumn(1, "Launch Type", width=120)
+        self.steamList.InsertColumn(1, "Launch Type", width=125)
         self.steamList.InsertColumn(2, "Tags", width=110)
         self.steamList.InsertColumn(3, "Target / Launch Options", width=260)
         self.steamList.Bind(wx.EVT_LIST_COL_CLICK, self.OnSteamColClick)
         self.steamList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.OnInspectSteamShortcut)
         sizer.Add(self.steamList, 1, wx.EXPAND | wx.BOTTOM, 6)
 
-        # Bottom action buttons
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self.btnInspectSteam = wx.Button(panel, label="Details...")
         self.btnInspectSteam.Bind(wx.EVT_BUTTON, self.OnInspectSteamShortcut)
@@ -594,28 +743,26 @@ class SteamGameImporterFrame(wx.Frame):
         panel.SetSizer(sizer)
         return panel
 
-    def _build_epic_panel(self, parent: wx.Window) -> wx.Panel:
+    def _build_store_panel(self, parent: wx.Window) -> wx.Panel:
         panel = wx.Panel(parent)
         sizer = wx.BoxSizer(wx.VERTICAL)
 
-        # Header
         header_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.lblEpicHeader = wx.StaticText(panel, label="Epic Games Library (0)")
-        hfont = self.lblEpicHeader.GetFont()
+        self.lblStoreHeader = wx.StaticText(panel, label="Store Library (0)")
+        hfont = self.lblStoreHeader.GetFont()
         hfont.SetWeight(wx.FONTWEIGHT_BOLD)
-        self.lblEpicHeader.SetFont(hfont)
-        header_row.Add(self.lblEpicHeader, 1, wx.ALIGN_CENTER_VERTICAL)
+        self.lblStoreHeader.SetFont(hfont)
+        header_row.Add(self.lblStoreHeader, 1, wx.ALIGN_CENTER_VERTICAL)
         sizer.Add(header_row, 0, wx.EXPAND | wx.BOTTOM, 4)
 
-        # Search bar
         search_row = wx.BoxSizer(wx.HORIZONTAL)
         search_row.Add(wx.StaticText(panel, label="Filter:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-        self.txtEpicSearch = wx.SearchCtrl(panel, style=wx.TE_PROCESS_ENTER)
-        self.txtEpicSearch.ShowCancelButton(True)
-        self.txtEpicSearch.SetDescriptiveText("Search Epic library...")
-        self.txtEpicSearch.Bind(wx.EVT_TEXT, lambda e: self.PopulateEpicList())
-        self.txtEpicSearch.Bind(wx.EVT_SEARCHCTRL_CANCEL_BTN, self._on_clear_epic_search)
-        search_row.Add(self.txtEpicSearch, 1, wx.EXPAND)
+        self.txtStoreSearch = wx.SearchCtrl(panel, style=wx.TE_PROCESS_ENTER)
+        self.txtStoreSearch.ShowCancelButton(True)
+        self.txtStoreSearch.SetDescriptiveText("Search store library...")
+        self.txtStoreSearch.Bind(wx.EVT_TEXT, lambda e: self.PopulateStoreList())
+        self.txtStoreSearch.Bind(wx.EVT_SEARCHCTRL_CANCEL_BTN, self._on_clear_store_search)
+        search_row.Add(self.txtStoreSearch, 1, wx.EXPAND)
         sizer.Add(search_row, 0, wx.EXPAND | wx.BOTTOM, 6)
 
         # Persistent filter checkboxes using ExtendedDialogs.ConfigCheckBox
@@ -635,9 +782,9 @@ class SteamGameImporterFrame(wx.Frame):
         sizer.Add(filter_row, 0, wx.EXPAND | wx.BOTTOM, 6)
 
         # ExtendedDialogs.ConfigCheckBox propagates EVT_CHECKBOX to its parent panel
-        panel.Bind(wx.EVT_CHECKBOX, self.OnEpicFilterCheckbox, self.chkHideDlc)
-        panel.Bind(wx.EVT_CHECKBOX, self.OnEpicFilterCheckbox, self.chkHideImported)
-        panel.Bind(wx.EVT_CHECKBOX, self.OnEpicFilterCheckbox, self.chkInstalledOnly)
+        panel.Bind(wx.EVT_CHECKBOX, self.OnStoreFilterCheckbox, self.chkHideDlc)
+        panel.Bind(wx.EVT_CHECKBOX, self.OnStoreFilterCheckbox, self.chkHideImported)
+        panel.Bind(wx.EVT_CHECKBOX, self.OnStoreFilterCheckbox, self.chkInstalledOnly)
 
         # Selection helper buttons
         sel_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -647,41 +794,46 @@ class SteamGameImporterFrame(wx.Frame):
         btn_none = wx.Button(panel, label="Select None")
         btn_inv = wx.Button(panel, label="Invert")
 
-        btn_all.Bind(wx.EVT_BUTTON, lambda e: self.SelectAllVisibleEpic())
-        btn_unimp.Bind(wx.EVT_BUTTON, lambda e: self.SelectNotImportedEpic())
-        btn_inst.Bind(wx.EVT_BUTTON, lambda e: self.SelectInstalledEpic())
-        btn_none.Bind(wx.EVT_BUTTON, lambda e: self.ClearEpicSelection())
-        btn_inv.Bind(wx.EVT_BUTTON, lambda e: self.InvertEpicSelection())
+        btn_all.Bind(wx.EVT_BUTTON, lambda e: self.SelectAllVisibleStoreGames())
+        btn_unimp.Bind(wx.EVT_BUTTON, lambda e: self.SelectNotImportedStoreGames())
+        btn_inst.Bind(wx.EVT_BUTTON, lambda e: self.SelectInstalledStoreGames())
+        btn_none.Bind(wx.EVT_BUTTON, lambda e: self.ClearStoreSelection())
+        btn_inv.Bind(wx.EVT_BUTTON, lambda e: self.InvertStoreSelection())
 
         for b in (btn_all, btn_unimp, btn_inst, btn_none, btn_inv):
             sel_row.Add(b, 0, wx.RIGHT, 5)
         sizer.Add(sel_row, 0, wx.EXPAND | wx.BOTTOM, 6)
 
-        # Epic games ListCtrl with native checkboxes
-        self.epicList = wx.ListCtrl(
+        # Store games ListCtrl with native checkboxes
+        self.storeList = wx.ListCtrl(
             panel,
             style=wx.LC_REPORT | wx.LC_HRULES | wx.LC_VRULES,
         )
-        self.epicList.EnableCheckBoxes(True)
-        self.epicList.InsertColumn(0, "Epic Game Title", width=250)
-        self.epicList.InsertColumn(1, "Install State", width=95)
-        self.epicList.InsertColumn(2, "Steam Status", width=105)
-        self.epicList.InsertColumn(3, "Cover Art", width=70)
-        self.epicList.InsertColumn(4, "Indirect Launch URI", width=260)
+        self.storeList.EnableCheckBoxes(True)
+        self.storeList.InsertColumn(0, "Game Title", width=250)
+        self.storeList.InsertColumn(1, "Install State", width=95)
+        self.storeList.InsertColumn(2, "Steam Status", width=105)
+        self.storeList.InsertColumn(3, "Cover Art", width=70)
+        self.storeList.InsertColumn(4, "Indirect Launch URI", width=260)
 
-        self.epicList.Bind(wx.EVT_LIST_ITEM_CHECKED, self.OnEpicItemCheckToggled)
-        self.epicList.Bind(wx.EVT_LIST_ITEM_UNCHECKED, self.OnEpicItemCheckToggled)
-        self.epicList.Bind(wx.EVT_LIST_COL_CLICK, self.OnEpicColClick)
-        self.epicList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.OnInspectEpicGame)
-        self.epicList.Bind(wx.EVT_KEY_DOWN, self.OnEpicListKeyDown)
+        self.storeList.Bind(wx.EVT_LIST_ITEM_CHECKED, self.OnStoreItemCheckToggled)
+        self.storeList.Bind(wx.EVT_LIST_ITEM_UNCHECKED, self.OnStoreItemCheckToggled)
+        self.storeList.Bind(wx.EVT_LIST_COL_CLICK, self.OnStoreColClick)
+        self.storeList.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self.OnInspectStoreGame)
+        self.storeList.Bind(wx.EVT_KEY_DOWN, self.OnStoreListKeyDown)
 
-        sizer.Add(self.epicList, 1, wx.EXPAND | wx.BOTTOM, 6)
+        sizer.Add(self.storeList, 1, wx.EXPAND | wx.BOTTOM, 6)
 
         # Bottom action row
         bottom_row = wx.BoxSizer(wx.HORIZONTAL)
-        self.btnInspectEpic = wx.Button(panel, label="Details...")
-        self.btnInspectEpic.Bind(wx.EVT_BUTTON, self.OnInspectEpicGame)
-        bottom_row.Add(self.btnInspectEpic, 0, wx.RIGHT, 8)
+        self.btnInspectStore = wx.Button(panel, label="Details...")
+        self.btnInspectStore.Bind(wx.EVT_BUTTON, self.OnInspectStoreGame)
+        bottom_row.Add(self.btnInspectStore, 0, wx.RIGHT, 6)
+
+        self.btnSetUbisoftId = wx.Button(panel, label="Set Game ID...")
+        self.btnSetUbisoftId.Bind(wx.EVT_BUTTON, self.OnSetUbisoftGameId)
+        bottom_row.Add(self.btnSetUbisoftId, 0, wx.RIGHT, 8)
+        self.btnSetUbisoftId.Hide()
 
         self.lblSelectedSummary = wx.StaticText(panel, label="Selected for import: 0")
         bottom_row.Add(self.lblSelectedSummary, 1, wx.ALIGN_CENTER_VERTICAL)
@@ -740,9 +892,24 @@ class SteamGameImporterFrame(wx.Frame):
         acct_id = (self.cfgSteamAccountId.ReadStringValue() or "").strip()
         return get_grid_dir(steam_path, acct_id)
 
+    def _sync_store_ui_chrome(self) -> None:
+        store = self.active_store
+        self.SetTitle(f"{APP_TITLE} ({store} -> Steam)")
+        self.txtStoreSearch.SetDescriptiveText(f"Search {store} library...")
+        self.storeList.SetColumnWidth(0, self.storeList.GetColumnWidth(0))
+        if self._is_ubisoft():
+            if not self.btnSetUbisoftId.IsShown():
+                self.btnSetUbisoftId.Show()
+                self.storePanel.Layout()
+        else:
+            if self.btnSetUbisoftId.IsShown():
+                self.btnSetUbisoftId.Hide()
+                self.storePanel.Layout()
+
     def RefreshAll(self) -> None:
         wx.BeginBusyCursor()
         try:
+            self._sync_store_ui_chrome()
             self._update_steam_running_banner()
             self._refresh_steam_accounts()
 
@@ -760,27 +927,55 @@ class SteamGameImporterFrame(wx.Frame):
                     self,
                 )
 
-            eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
-            legacy_dir = (self.cfgEpicLegacyDir.ReadStringValue() or "").strip()
-            self.epic_games = scan_epic_library(eglv2_dir=eglv2_dir, legacy_manifests_dir=legacy_dir)
+            if self._is_ubisoft():
+                ubi_data_dir = (self.cfgUbisoftDataDir.ReadStringValue() or "").strip()
+                ubi_shortcuts_dir = (self.cfgUbisoftShortcutsDir.ReadStringValue() or "").strip()
+                ubi_exe = (self.cfgUbisoftLauncherExe.ReadStringValue() or "").strip()
+                ubi_install_dir = os.path.dirname(ubi_exe) if ubi_exe else detect_ubisoft_install_dir()
+                custom_ids = self._resolve_custom_ubisoft_ids_lookup()
+                games = scan_ubisoft_library(
+                    ubisoft_data_dir=ubi_data_dir,
+                    ubisoft_install_dir=ubi_install_dir,
+                    shortcuts_dir=ubi_shortcuts_dir,
+                    custom_game_ids=custom_ids,
+                )
+                # Also check SafeTag keys for any games still missing a numeric game_id
+                if custom_ids:
+                    for g in games:
+                        if not g.game_id:
+                            cand = ""
+                            if g.space_id:
+                                cand = custom_ids.get(self.config.SafeTag(g.space_id), "")
+                            if not cand:
+                                norm_t = normalize_title(g.title)
+                                if norm_t:
+                                    cand = custom_ids.get(self.config.SafeTag(norm_t), "")
+                            if cand and cand.isdigit():
+                                g.game_id = cand
+                self.store_games = list(games)
+            else:
+                eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
+                legacy_dir = (self.cfgEpicLegacyDir.ReadStringValue() or "").strip()
+                self.store_games = list(
+                    scan_epic_library(eglv2_dir=eglv2_dir, legacy_manifests_dir=legacy_dir)
+                )
 
-            # Prune checked keys that no longer exist
-            valid_keys = {g.relationship_id for g in self.epic_games}
-            self.checked_epic_keys.intersection_update(valid_keys)
+            valid_keys = {g.relationship_id for g in self.store_games}
+            self.checked_store_keys.intersection_update(valid_keys)
 
             self._rebuild_match_map()
             self.PopulateSteamList()
-            self.PopulateEpicList()
+            self.PopulateStoreList()
 
-            base_games = sum(1 for g in self.epic_games if not g.is_dlc_or_extra)
-            installed_count = sum(1 for g in self.epic_games if g.is_installed and not g.is_dlc_or_extra)
+            base_games = sum(1 for g in self.store_games if not g.is_dlc_or_extra)
+            installed_count = sum(1 for g in self.store_games if g.is_installed and not g.is_dlc_or_extra)
             in_steam_count = sum(
-                1 for g in self.epic_games if not g.is_dlc_or_extra and g.relationship_id in self.epic_match_map
+                1 for g in self.store_games if not g.is_dlc_or_extra and g.relationship_id in self.store_match_map
             )
             self.SetStatusText(
                 f"Loaded {len(self.steam_shortcuts)} Steam shortcuts | "
-                f"{base_games} Epic games ({installed_count} installed, {in_steam_count} already in Steam, "
-                f"{len(self.epic_games) - base_games} DLC/extras).",
+                f"{base_games} {self.active_store} games ({installed_count} installed, "
+                f"{in_steam_count} already in Steam, {len(self.store_games) - base_games} DLC/extras).",
                 0,
             )
         finally:
@@ -788,11 +983,22 @@ class SteamGameImporterFrame(wx.Frame):
                 wx.EndBusyCursor()
 
     def _rebuild_match_map(self) -> None:
-        self.epic_match_map = {}
-        for g in self.epic_games:
-            match = find_matching_steam_shortcut(g, self.steam_shortcuts)
+        self.store_match_map = {}
+        for g in self.store_games:
+            if isinstance(g, UbisoftGame):
+                match = find_matching_ubisoft_shortcut(g, self.steam_shortcuts)
+            else:
+                match = find_matching_steam_shortcut(g, self.steam_shortcuts)
             if match is not None:
-                self.epic_match_map[g.relationship_id] = match
+                self.store_match_map[g.relationship_id] = match
+
+    def _format_game_uri(self, game: StoreGame) -> str:
+        if isinstance(game, UbisoftGame):
+            tpl = (self.cfgUbisoftLaunchUriTemplate.ReadStringValue() or "").strip()
+            return game.build_launch_uri(template=tpl)
+        silent = self.cfgSilentLaunch.ReadBooleanValue()
+        tpl = (self.cfgLaunchUriTemplate.ReadStringValue() or "").strip()
+        return game.build_launch_uri(silent=silent, template=tpl)
 
     # ------------------------------------------------------------------
     # Steam List Population & Sorting
@@ -855,88 +1061,89 @@ class SteamGameImporterFrame(wx.Frame):
         self.PopulateSteamList()
 
     # ------------------------------------------------------------------
-    # Epic List Population, Filtering, Sorting & Selection
+    # Store List Population, Filtering, Sorting & Selection
     # ------------------------------------------------------------------
-    def PopulateEpicList(self) -> None:
-        query = self.txtEpicSearch.GetValue().strip().lower()
+    def PopulateStoreList(self) -> None:
+        query = self.txtStoreSearch.GetValue().strip().lower()
         hide_dlc = self.cfgHideDlc.ReadBooleanValue()
         hide_imported = self.cfgHideImported.ReadBooleanValue()
         installed_only = self.cfgInstalledOnly.ReadBooleanValue()
-        silent = self.cfgSilentLaunch.ReadBooleanValue()
-        template = self.cfgLaunchUriTemplate.ReadStringValue() or ""
 
-        filtered: List[EpicGame] = []
-        for g in self.epic_games:
+        filtered: List[StoreGame] = []
+        for g in self.store_games:
             if hide_dlc and g.is_dlc_or_extra:
                 continue
-            in_steam = g.relationship_id in self.epic_match_map
+            in_steam = g.relationship_id in self.store_match_map
             if hide_imported and in_steam:
                 continue
             if installed_only and not g.is_installed:
                 continue
             if query:
-                haystack = f"{g.title} {g.app_name} {' '.join(g.categories)}".lower()
+                extra = g.app_name if isinstance(g, EpicGame) else f"{g.game_id} {g.space_id} {g.source}"
+                haystack = f"{g.title} {extra} {' '.join(g.categories)}".lower()
                 if query not in haystack:
                     continue
             filtered.append(g)
 
-        def sort_key(g: EpicGame):
-            in_steam = g.relationship_id in self.epic_match_map
-            if self.epic_sort_col == 0:
+        def sort_key(g: StoreGame):
+            in_steam = g.relationship_id in self.store_match_map
+            if self.store_sort_col == 0:
                 return g.title.lower()
-            if self.epic_sort_col == 1:
+            if self.store_sort_col == 1:
                 return (0 if g.is_installed else 1, g.title.lower())
-            if self.epic_sort_col == 2:
+            if self.store_sort_col == 2:
                 return (0 if in_steam else 1, g.title.lower())
-            if self.epic_sort_col == 3:
+            if self.store_sort_col == 3:
                 has_art = bool(g.portrait_image or g.wide_image)
                 return (0 if has_art else 1, g.title.lower())
-            return (g.build_launch_uri(silent=silent, template=template).lower(), g.title.lower())
+            return (self._format_game_uri(g).lower(), g.title.lower())
 
-        filtered.sort(key=sort_key, reverse=not self.epic_sort_asc)
-        self.filtered_epic_games = filtered
+        filtered.sort(key=sort_key, reverse=not self.store_sort_asc)
+        self.filtered_store_games = filtered
 
         muted_colour = wx.Colour(110, 110, 110)
 
-        self._populating_epic_list = True
-        self.epicList.Freeze()
+        self._populating_store_list = True
+        self.storeList.Freeze()
         try:
-            self.epicList.DeleteAllItems()
+            self.storeList.DeleteAllItems()
             for row, g in enumerate(filtered):
-                in_steam = g.relationship_id in self.epic_match_map
+                in_steam = g.relationship_id in self.store_match_map
                 install_label = "Installed" if g.is_installed else "On-Demand"
                 steam_label = "In Steam" if in_steam else "Not Imported"
                 art_label = "Yes" if (g.portrait_image or g.wide_image) else "No"
-                uri = g.build_launch_uri(silent=silent, template=template)
+                uri = self._format_game_uri(g)
+                if not uri and isinstance(g, UbisoftGame):
+                    uri = "(Numeric Game ID needed)"
 
-                item_idx = self.epicList.InsertItem(row, g.title)
-                self.epicList.SetItem(item_idx, 1, install_label)
-                self.epicList.SetItem(item_idx, 2, steam_label)
-                self.epicList.SetItem(item_idx, 3, art_label)
-                self.epicList.SetItem(item_idx, 4, uri)
-                self.epicList.SetItemData(item_idx, row)
+                item_idx = self.storeList.InsertItem(row, g.title)
+                self.storeList.SetItem(item_idx, 1, install_label)
+                self.storeList.SetItem(item_idx, 2, steam_label)
+                self.storeList.SetItem(item_idx, 3, art_label)
+                self.storeList.SetItem(item_idx, 4, uri)
+                self.storeList.SetItemData(item_idx, row)
 
-                if g.relationship_id in self.checked_epic_keys:
-                    self.epicList.CheckItem(item_idx, True)
+                if g.relationship_id in self.checked_store_keys:
+                    self.storeList.CheckItem(item_idx, True)
 
                 if in_steam:
-                    self.epicList.SetItemTextColour(item_idx, muted_colour)
+                    self.storeList.SetItemTextColour(item_idx, muted_colour)
         finally:
-            self.epicList.Thaw()
-            self._populating_epic_list = False
+            self.storeList.Thaw()
+            self._populating_store_list = False
 
-        self._update_epic_selection_labels()
+        self._update_store_selection_labels()
 
-    def _update_epic_selection_labels(self) -> None:
-        total = len(self.epic_games)
-        shown = len(self.filtered_epic_games)
-        selected_count = len(self.checked_epic_keys)
+    def _update_store_selection_labels(self) -> None:
+        total = len(self.store_games)
+        shown = len(self.filtered_store_games)
+        selected_count = len(self.checked_store_keys)
         visible_selected = sum(
-            1 for g in self.filtered_epic_games if g.relationship_id in self.checked_epic_keys
+            1 for g in self.filtered_store_games if g.relationship_id in self.checked_store_keys
         )
 
-        self.lblEpicHeader.SetLabel(
-            f"Epic Games Library ({shown} shown / {total} total | {selected_count} selected)"
+        self.lblStoreHeader.SetLabel(
+            f"{self.active_store} Library ({shown} shown / {total} total | {selected_count} selected)"
         )
         if selected_count == visible_selected:
             self.lblSelectedSummary.SetLabel(f"Selected for import: {selected_count}")
@@ -949,121 +1156,163 @@ class SteamGameImporterFrame(wx.Frame):
         self.btnImportTop.Enable(selected_count > 0)
         self.btnImportBottom.Enable(selected_count > 0)
 
-    def OnEpicFilterCheckbox(self, event: wx.CommandEvent) -> None:
-        self.PopulateEpicList()
+    def OnStoreFilterCheckbox(self, event: wx.CommandEvent) -> None:
+        self.PopulateStoreList()
 
-    def OnEpicColClick(self, event: wx.ListEvent) -> None:
+    def OnStoreColClick(self, event: wx.ListEvent) -> None:
         col = event.GetColumn()
-        if col == self.epic_sort_col:
-            self.epic_sort_asc = not self.epic_sort_asc
+        if col == self.store_sort_col:
+            self.store_sort_asc = not self.store_sort_asc
         else:
-            self.epic_sort_col = col
-            self.epic_sort_asc = True
-        self.PopulateEpicList()
+            self.store_sort_col = col
+            self.store_sort_asc = True
+        self.PopulateStoreList()
 
-    def _on_clear_epic_search(self, event: wx.CommandEvent) -> None:
-        self.txtEpicSearch.SetValue("")
-        self.PopulateEpicList()
+    def _on_clear_store_search(self, event: wx.CommandEvent) -> None:
+        self.txtStoreSearch.SetValue("")
+        self.PopulateStoreList()
 
-    def OnEpicItemCheckToggled(self, event: wx.ListEvent) -> None:
-        if self._populating_epic_list:
+    def OnStoreItemCheckToggled(self, event: wx.ListEvent) -> None:
+        if self._populating_store_list:
             return
         idx = event.GetIndex()
-        if 0 <= idx < len(self.filtered_epic_games):
-            key = self.filtered_epic_games[idx].relationship_id
-            if self.epicList.IsItemChecked(idx):
-                self.checked_epic_keys.add(key)
+        if 0 <= idx < len(self.filtered_store_games):
+            key = self.filtered_store_games[idx].relationship_id
+            if self.storeList.IsItemChecked(idx):
+                self.checked_store_keys.add(key)
             else:
-                self.checked_epic_keys.discard(key)
-            self._update_epic_selection_labels()
+                self.checked_store_keys.discard(key)
+            self._update_store_selection_labels()
 
-    def OnEpicListKeyDown(self, event: wx.KeyEvent) -> None:
-        # Allow spacebar to toggle checkboxes for all highlighted rows at once
+    def OnStoreListKeyDown(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_SPACE:
             selected_rows = []
-            idx = self.epicList.GetFirstSelected()
+            idx = self.storeList.GetFirstSelected()
             while idx != -1:
                 selected_rows.append(idx)
-                idx = self.epicList.GetNextSelected(idx)
+                idx = self.storeList.GetNextSelected(idx)
 
             if len(selected_rows) > 1:
-                any_unchecked = any(not self.epicList.IsItemChecked(r) for r in selected_rows)
-                self._populating_epic_list = True
+                any_unchecked = any(not self.storeList.IsItemChecked(r) for r in selected_rows)
+                self._populating_store_list = True
                 try:
                     for r in selected_rows:
-                        self.epicList.CheckItem(r, any_unchecked)
-                        key = self.filtered_epic_games[r].relationship_id
+                        self.storeList.CheckItem(r, any_unchecked)
+                        key = self.filtered_store_games[r].relationship_id
                         if any_unchecked:
-                            self.checked_epic_keys.add(key)
+                            self.checked_store_keys.add(key)
                         else:
-                            self.checked_epic_keys.discard(key)
+                            self.checked_store_keys.discard(key)
                 finally:
-                    self._populating_epic_list = False
-                self._update_epic_selection_labels()
+                    self._populating_store_list = False
+                self._update_store_selection_labels()
                 return
         event.Skip()
 
-    def SelectAllVisibleEpic(self) -> None:
-        self._populating_epic_list = True
+    def SelectAllVisibleStoreGames(self) -> None:
+        self._populating_store_list = True
         try:
-            for row, g in enumerate(self.filtered_epic_games):
-                self.checked_epic_keys.add(g.relationship_id)
-                self.epicList.CheckItem(row, True)
+            for row, g in enumerate(self.filtered_store_games):
+                self.checked_store_keys.add(g.relationship_id)
+                self.storeList.CheckItem(row, True)
         finally:
-            self._populating_epic_list = False
-        self._update_epic_selection_labels()
+            self._populating_store_list = False
+        self._update_store_selection_labels()
 
-    def SelectNotImportedEpic(self) -> None:
-        self._populating_epic_list = True
+    def SelectNotImportedStoreGames(self) -> None:
+        self._populating_store_list = True
         try:
-            for row, g in enumerate(self.filtered_epic_games):
-                should_check = g.relationship_id not in self.epic_match_map
+            for row, g in enumerate(self.filtered_store_games):
+                should_check = g.relationship_id not in self.store_match_map
                 if should_check:
-                    self.checked_epic_keys.add(g.relationship_id)
+                    self.checked_store_keys.add(g.relationship_id)
                 else:
-                    self.checked_epic_keys.discard(g.relationship_id)
-                self.epicList.CheckItem(row, should_check)
+                    self.checked_store_keys.discard(g.relationship_id)
+                self.storeList.CheckItem(row, should_check)
         finally:
-            self._populating_epic_list = False
-        self._update_epic_selection_labels()
+            self._populating_store_list = False
+        self._update_store_selection_labels()
 
-    def SelectInstalledEpic(self) -> None:
-        self._populating_epic_list = True
+    def SelectInstalledStoreGames(self) -> None:
+        self._populating_store_list = True
         try:
-            for row, g in enumerate(self.filtered_epic_games):
+            for row, g in enumerate(self.filtered_store_games):
                 should_check = g.is_installed
                 if should_check:
-                    self.checked_epic_keys.add(g.relationship_id)
+                    self.checked_store_keys.add(g.relationship_id)
                 else:
-                    self.checked_epic_keys.discard(g.relationship_id)
-                self.epicList.CheckItem(row, should_check)
+                    self.checked_store_keys.discard(g.relationship_id)
+                self.storeList.CheckItem(row, should_check)
         finally:
-            self._populating_epic_list = False
-        self._update_epic_selection_labels()
+            self._populating_store_list = False
+        self._update_store_selection_labels()
 
-    def ClearEpicSelection(self) -> None:
-        self.checked_epic_keys.clear()
-        self._populating_epic_list = True
+    def ClearStoreSelection(self) -> None:
+        self.checked_store_keys.clear()
+        self._populating_store_list = True
         try:
-            for row in range(self.epicList.GetItemCount()):
-                self.epicList.CheckItem(row, False)
+            for row in range(self.storeList.GetItemCount()):
+                self.storeList.CheckItem(row, False)
         finally:
-            self._populating_epic_list = False
-        self._update_epic_selection_labels()
+            self._populating_store_list = False
+        self._update_store_selection_labels()
 
-    def InvertEpicSelection(self) -> None:
-        self._populating_epic_list = True
+    def InvertStoreSelection(self) -> None:
+        self._populating_store_list = True
         try:
-            for row, g in enumerate(self.filtered_epic_games):
-                if g.relationship_id in self.checked_epic_keys:
-                    self.checked_epic_keys.discard(g.relationship_id)
-                    self.epicList.CheckItem(row, False)
+            for row, g in enumerate(self.filtered_store_games):
+                if g.relationship_id in self.checked_store_keys:
+                    self.checked_store_keys.discard(g.relationship_id)
+                    self.storeList.CheckItem(row, False)
                 else:
-                    self.checked_epic_keys.add(g.relationship_id)
-                    self.epicList.CheckItem(row, True)
+                    self.checked_store_keys.add(g.relationship_id)
+                    self.storeList.CheckItem(row, True)
         finally:
-            self._populating_epic_list = False
-        self._update_epic_selection_labels()
+            self._populating_store_list = False
+        self._update_store_selection_labels()
+
+    def OnSetUbisoftGameId(self, event: wx.CommandEvent) -> None:
+        if not self._is_ubisoft():
+            return
+        row = self.storeList.GetFirstSelected()
+        if row == -1 or row >= len(self.filtered_store_games):
+            wx.MessageBox(
+                "Select a Ubisoft Connect game in the list first.",
+                "No Game Selected",
+                wx.OK | wx.ICON_INFORMATION,
+                self,
+            )
+            return
+        g = self.filtered_store_games[row]
+        if not isinstance(g, UbisoftGame):
+            return
+        val = wx.GetTextFromUser(
+            f"Enter the numeric Ubisoft / Uplay Game ID for '{g.title}'\n"
+            "(used for uplay://launch/<GameID>/0 — can be found in a Ubisoft desktop shortcut "
+            "or your Ubisoft savegames folder):",
+            "Set Ubisoft Game ID",
+            default_value=g.game_id,
+            parent=self,
+        ).strip()
+        if not val:
+            return
+        if not val.isdigit():
+            wx.MessageBox(
+                "Ubisoft Game ID must be numeric (e.g. 1803).",
+                "Invalid Game ID",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            return
+        old_key = g.relationship_id
+        was_checked = old_key in self.checked_store_keys
+        g.game_id = val
+        self._save_custom_ubisoft_game_id(g, val)
+        if was_checked:
+            self.checked_store_keys.discard(old_key)
+            self.checked_store_keys.add(g.relationship_id)
+        self._rebuild_match_map()
+        self.PopulateStoreList()
 
     # ------------------------------------------------------------------
     # Import / Remove / Restore / Inspect Actions
@@ -1085,10 +1334,13 @@ class SteamGameImporterFrame(wx.Frame):
         return res == wx.YES
 
     def OnImportSelected(self, event: wx.CommandEvent) -> None:
-        selected_games = [g for g in self.epic_games if g.relationship_id in self.checked_epic_keys]
+        store_name = self.active_store
+        is_ubisoft = self._is_ubisoft()
+
+        selected_games = [g for g in self.store_games if g.relationship_id in self.checked_store_keys]
         if not selected_games:
             wx.MessageBox(
-                "Please check one or more Epic games to import.",
+                f"Please check one or more {store_name} games to import.",
                 "No Games Selected",
                 wx.OK | wx.ICON_INFORMATION,
                 self,
@@ -1115,6 +1367,7 @@ class SteamGameImporterFrame(wx.Frame):
 
         mode_dlg = ImportModeDialog(
             self,
+            store_name=store_name,
             total_selected=len(selected_games),
             installed_with_exe=installed_with_exe,
             default_mode=IMPORT_MODE_DIRECT,
@@ -1127,16 +1380,30 @@ class SteamGameImporterFrame(wx.Frame):
         finally:
             mode_dlg.Destroy()
 
-        epic_exe = (self.cfgEpicLauncherExe.ReadStringValue() or "").strip()
-        needs_epic_exe = (
+        if is_ubisoft:
+            launcher_exe = (self.cfgUbisoftLauncherExe.ReadStringValue() or "").strip()
+            launcher_label = "UbisoftConnect.exe"
+            stream_script = (self.cfgUbisoftStreamScript.ReadStringValue() or "").strip()
+            stream_script_label = "UbisoftGameLauncher.py"
+            steam_tag = (self.cfgUbisoftSteamTag.ReadStringValue() or "").strip()
+            store_short = "Ubisoft"
+        else:
+            launcher_exe = (self.cfgEpicLauncherExe.ReadStringValue() or "").strip()
+            launcher_label = "EpicGamesLauncher.exe"
+            stream_script = (self.cfgStreamLauncherScript.ReadStringValue() or "").strip()
+            stream_script_label = "EpicGameLauncher.py"
+            steam_tag = (self.cfgSteamTag.ReadStringValue() or "").strip()
+            store_short = "Epic"
+
+        needs_launcher_exe = (
             import_mode in (IMPORT_MODE_INDIRECT, IMPORT_MODE_STREAM)
             or (import_mode == IMPORT_MODE_DIRECT and fallback_to_indirect and uninstalled_count > 0)
         )
-        if needs_epic_exe and (not epic_exe or not os.path.isfile(epic_exe)):
+        if needs_launcher_exe and (not launcher_exe or not os.path.isfile(launcher_exe)):
             wx.MessageBox(
-                f"Epic Games Launcher executable not found:\n{epic_exe or '(not configured)'}\n\n"
-                "Please set the path to EpicGamesLauncher.exe in Configuration.",
-                "Epic Launcher Not Found",
+                f"{store_name} launcher executable not found:\n{launcher_exe or '(not configured)'}\n\n"
+                f"Please set the path to {launcher_label} in Configuration.",
+                "Store Launcher Not Found",
                 wx.OK | wx.ICON_ERROR,
                 self,
             )
@@ -1144,7 +1411,6 @@ class SteamGameImporterFrame(wx.Frame):
             return
 
         python_exe = (self.cfgPythonExe.ReadStringValue() or "").strip()
-        stream_script = (self.cfgStreamLauncherScript.ReadStringValue() or "").strip()
         if import_mode == IMPORT_MODE_STREAM:
             if not python_exe or not os.path.isfile(python_exe):
                 wx.MessageBox(
@@ -1158,8 +1424,8 @@ class SteamGameImporterFrame(wx.Frame):
                 return
             if not stream_script or not os.path.isfile(stream_script):
                 wx.MessageBox(
-                    f"EpicGameLauncher.py script not found:\n{stream_script or '(not configured)'}\n\n"
-                    "Please set EpicGameLauncher.py Script in Configuration.",
+                    f"{stream_script_label} script not found:\n{stream_script or '(not configured)'}\n\n"
+                    f"Please set {stream_script_label} Script in Configuration.",
                     "Stream Launcher Script Not Found",
                     wx.OK | wx.ICON_ERROR,
                     self,
@@ -1178,41 +1444,68 @@ class SteamGameImporterFrame(wx.Frame):
             )
             return
 
+        # For Ubisoft games needing an indirect URI without a numeric Game ID, offer to enter IDs now
+        if is_ubisoft and needs_launcher_exe:
+            for g in selected_games:
+                if not isinstance(g, UbisoftGame):
+                    continue
+                needs_uri_for_game = (
+                    import_mode in (IMPORT_MODE_INDIRECT, IMPORT_MODE_STREAM)
+                    or (import_mode == IMPORT_MODE_DIRECT and not g.full_exe_path and fallback_to_indirect)
+                )
+                if needs_uri_for_game and not g.has_numeric_id:
+                    entered = wx.GetTextFromUser(
+                        f"'{g.title}' was discovered from Ubisoft Connect's cache without a numeric Game ID.\n"
+                        "Ubisoft's uplay://launch/<GameID>/0 protocol requires the numeric ID.\n\n"
+                        "Enter the numeric Game ID (or leave blank to skip this game):",
+                        f"Ubisoft Game ID Needed: {g.title}",
+                        default_value="",
+                        parent=self,
+                    ).strip()
+                    if entered.isdigit():
+                        old_key = g.relationship_id
+                        g.game_id = entered
+                        self._save_custom_ubisoft_game_id(g, entered)
+                        if old_key in self.checked_store_keys:
+                            self.checked_store_keys.discard(old_key)
+                            self.checked_store_keys.add(g.relationship_id)
+
         update_existing = self.cfgUpdateExisting.ReadBooleanValue()
         import_art = self.cfgImportCoverArt.ReadBooleanValue()
-        silent_launch = self.cfgSilentLaunch.ReadBooleanValue()
-        uri_template = (self.cfgLaunchUriTemplate.ReadStringValue() or "").strip()
-        steam_tag = (self.cfgSteamTag.ReadStringValue() or "").strip()
         do_backup = self.cfgBackupShortcuts.ReadBooleanValue()
         eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
         legacy_dir = (self.cfgEpicLegacyDir.ReadStringValue() or "").strip()
 
-        new_count = sum(1 for g in selected_games if g.relationship_id not in self.epic_match_map)
+        new_count = sum(1 for g in selected_games if g.relationship_id not in self.store_match_map)
         existing_count = len(selected_games) - new_count
 
         mode_label_map = {
-            IMPORT_MODE_INDIRECT: f"Epic (Indirect) via {os.path.basename(epic_exe) if epic_exe else 'EpicGamesLauncher.exe'}",
-            IMPORT_MODE_DIRECT: "Epic (Direct) via each game's executable",
-            IMPORT_MODE_STREAM: f"Epic (Launcher) via {os.path.basename(python_exe)} -> {os.path.basename(stream_script)}",
+            IMPORT_MODE_INDIRECT: f"{store_short} (Indirect) via {os.path.basename(launcher_exe) if launcher_exe else launcher_label}",
+            IMPORT_MODE_DIRECT: f"{store_short} (Direct) via each game's executable",
+            IMPORT_MODE_STREAM: f"{store_short} (Launcher) via {os.path.basename(python_exe)} -> {os.path.basename(stream_script)}",
         }
         mode_short_map = {
-            IMPORT_MODE_INDIRECT: "Epic (Indirect)",
-            IMPORT_MODE_DIRECT: "Epic (Direct)",
-            IMPORT_MODE_STREAM: "Epic (Launcher)",
+            IMPORT_MODE_INDIRECT: f"{store_short} (Indirect)",
+            IMPORT_MODE_DIRECT: f"{store_short} (Direct)",
+            IMPORT_MODE_STREAM: f"{store_short} (Launcher)",
         }
         existing_action = f"update to {mode_short_map[import_mode]}" if update_existing else "skip"
 
         confirm_lines = [
-            f"Import {len(selected_games)} selected Epic game(s) into Steam?\n",
+            f"Import {len(selected_games)} selected {store_name} game(s) into Steam?\n",
             f"  Launch Mode: {mode_label_map[import_mode]}",
             f"  New shortcuts to add: {new_count}",
             f"  Already in Steam (will {existing_action}): {existing_count}",
         ]
         if import_mode == IMPORT_MODE_DIRECT and uninstalled_count > 0:
-            uninst_action = "fall back to Epic (Indirect)" if fallback_to_indirect else "skip (no local executable)"
+            uninst_action = (
+                f"fall back to {store_short} (Indirect)"
+                if fallback_to_indirect
+                else "skip (no local executable)"
+            )
             confirm_lines.append(f"  Uninstalled games ({uninstalled_count}): will {uninst_action}")
-        if needs_epic_exe:
-            confirm_lines.append(f"  Epic Launcher Exe: {epic_exe}")
+        if needs_launcher_exe:
+            confirm_lines.append(f"  Store Launcher Exe: {launcher_exe}")
         confirm_lines.extend(
             [
                 f"  Steam Tag: {steam_tag or '(none)'}",
@@ -1223,15 +1516,14 @@ class SteamGameImporterFrame(wx.Frame):
         if wx.MessageBox("\n".join(confirm_lines), "Confirm Import", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
             return
 
-        epic_start_dir = os.path.dirname(epic_exe) if epic_exe else ""
-        if epic_start_dir and not epic_start_dir.endswith(os.sep):
-            epic_start_dir += os.sep
+        launcher_start_dir = os.path.dirname(launcher_exe) if launcher_exe else ""
+        if launcher_start_dir and not launcher_start_dir.endswith(os.sep):
+            launcher_start_dir += os.sep
         stream_start_dir = os.path.dirname(stream_script) if stream_script else ""
         if stream_start_dir and not stream_start_dir.endswith(os.sep):
             stream_start_dir += os.sep
         grid_dir = self._current_grid_dir()
 
-        # Reload fresh shortcuts from disk right before mutating
         try:
             shortcuts = load_shortcuts(shortcuts_path)
         except Exception as exc:
@@ -1247,12 +1539,13 @@ class SteamGameImporterFrame(wx.Frame):
         updated = 0
         skipped = 0
         skipped_no_exe = 0
+        skipped_no_id = 0
         fallback_indirect_count = 0
         art_copied = 0
         cancelled = False
 
         self.progressBar.SetRange(max(len(selected_games), 1))
-        self.progressBar.SetContext("Importing Epic games...")
+        self.progressBar.SetContext(f"Importing {store_name} games...")
         self.progressBar.SetFinishText("Import complete")
         self.progressBar.Show()
         self.rootPanel.Layout()
@@ -1265,7 +1558,7 @@ class SteamGameImporterFrame(wx.Frame):
                     break
 
                 self.progressBar.SetContext(f"Importing: {game.title}")
-                launch_uri = game.build_launch_uri(silent=silent_launch, template=uri_template)
+                launch_uri = self._format_game_uri(game)
 
                 if import_mode == IMPORT_MODE_DIRECT:
                     if game.full_exe_path:
@@ -1276,8 +1569,12 @@ class SteamGameImporterFrame(wx.Frame):
                         launch_options = game.launch_command
                         icon_path = game.full_exe_path
                     elif fallback_to_indirect:
-                        target_exe = epic_exe
-                        target_start_dir = epic_start_dir
+                        if not launch_uri:
+                            skipped_no_id += 1
+                            self.progressBar.SetValue(idx, checkDelta=False)
+                            continue
+                        target_exe = launcher_exe
+                        target_start_dir = launcher_start_dir
                         launch_options = launch_uri
                         icon_path = game.best_icon_path
                         fallback_indirect_count += 1
@@ -1286,25 +1583,44 @@ class SteamGameImporterFrame(wx.Frame):
                         self.progressBar.SetValue(idx, checkDelta=False)
                         continue
                 elif import_mode == IMPORT_MODE_STREAM:
+                    if not launch_uri:
+                        skipped_no_id += 1
+                        self.progressBar.SetValue(idx, checkDelta=False)
+                        continue
                     target_exe = python_exe
                     target_start_dir = stream_start_dir
-                    launch_options = build_stream_launch_options(
-                        launcher_script=stream_script,
-                        epic_launcher_exe=epic_exe,
-                        game=game,
-                        launch_uri=launch_uri,
-                        epic_data_dir=eglv2_dir,
-                        legacy_manifests_dir=legacy_dir,
-                    )
+                    if isinstance(game, UbisoftGame):
+                        launch_options = build_ubisoft_stream_launch_options(
+                            launcher_script=stream_script,
+                            ubisoft_launcher_exe=launcher_exe,
+                            game=game,
+                            launch_uri=launch_uri,
+                        )
+                    else:
+                        launch_options = build_stream_launch_options(
+                            launcher_script=stream_script,
+                            epic_launcher_exe=launcher_exe,
+                            game=game,
+                            launch_uri=launch_uri,
+                            epic_data_dir=eglv2_dir,
+                            legacy_manifests_dir=legacy_dir,
+                        )
                     icon_path = game.best_icon_path
                 else:
                     # IMPORT_MODE_INDIRECT
-                    target_exe = epic_exe
-                    target_start_dir = epic_start_dir
+                    if not launch_uri:
+                        skipped_no_id += 1
+                        self.progressBar.SetValue(idx, checkDelta=False)
+                        continue
+                    target_exe = launcher_exe
+                    target_start_dir = launcher_start_dir
                     launch_options = launch_uri
                     icon_path = game.best_icon_path
 
-                match = find_matching_steam_shortcut(game, shortcuts)
+                if isinstance(game, UbisoftGame):
+                    match = find_matching_ubisoft_shortcut(game, shortcuts)
+                else:
+                    match = find_matching_steam_shortcut(game, shortcuts)
 
                 if match is not None:
                     if not update_existing:
@@ -1332,7 +1648,7 @@ class SteamGameImporterFrame(wx.Frame):
                             )
                             art_copied += len(copied)
                         updated += 1
-                        self.checked_epic_keys.discard(game.relationship_id)
+                        self.checked_store_keys.discard(game.relationship_id)
                 else:
                     sc = create_steam_shortcut(
                         appname=game.title,
@@ -1354,7 +1670,7 @@ class SteamGameImporterFrame(wx.Frame):
                         )
                         art_copied += len(copied)
                     added += 1
-                    self.checked_epic_keys.discard(game.relationship_id)
+                    self.checked_store_keys.discard(game.relationship_id)
 
                 self.progressBar.SetValue(idx, checkDelta=False)
         finally:
@@ -1371,6 +1687,8 @@ class SteamGameImporterFrame(wx.Frame):
                 reason_parts.append(f"{skipped} already in Steam")
             if skipped_no_exe:
                 reason_parts.append(f"{skipped_no_exe} uninstalled with no local executable")
+            if skipped_no_id:
+                reason_parts.append(f"{skipped_no_id} missing numeric Ubisoft Game ID")
             reason_text = ", ".join(reason_parts) or "no eligible games"
             wx.MessageBox(
                 f"No changes needed ({reason_text}).\n\n"
@@ -1396,6 +1714,7 @@ class SteamGameImporterFrame(wx.Frame):
         self.RefreshAll()
 
         summary_lines = [
+            f"Store: {store_name}",
             f"Mode: {mode_short_map[import_mode]}",
             f"Added: {added}",
             f"Updated: {updated}",
@@ -1403,8 +1722,12 @@ class SteamGameImporterFrame(wx.Frame):
         ]
         if skipped_no_exe:
             summary_lines.append(f"Skipped (not installed / no executable): {skipped_no_exe}")
+        if skipped_no_id:
+            summary_lines.append(f"Skipped (missing numeric Ubisoft Game ID): {skipped_no_id}")
         if fallback_indirect_count:
-            summary_lines.append(f"Fell back to Epic (Indirect) for uninstalled games: {fallback_indirect_count}")
+            summary_lines.append(
+                f"Fell back to {store_short} (Indirect) for uninstalled games: {fallback_indirect_count}"
+            )
         if import_art:
             summary_lines.append(f"Grid cover images copied: {art_copied}")
         if backup_path:
@@ -1543,31 +1866,50 @@ class SteamGameImporterFrame(wx.Frame):
         dlg.ShowModal()
         dlg.Destroy()
 
-    def OnInspectEpicGame(self, event: wx.Event) -> None:
-        row = self.epicList.GetFirstSelected()
-        if row == -1 or row >= len(self.filtered_epic_games):
+    def OnInspectStoreGame(self, event: wx.Event) -> None:
+        row = self.storeList.GetFirstSelected()
+        if row == -1 or row >= len(self.filtered_store_games):
             return
-        g = self.filtered_epic_games[row]
-        silent = self.cfgSilentLaunch.ReadBooleanValue()
-        template = self.cfgLaunchUriTemplate.ReadStringValue() or ""
-        epic_exe = self.cfgEpicLauncherExe.ReadStringValue() or ""
-        matched = self.epic_match_map.get(g.relationship_id)
+        g = self.filtered_store_games[row]
+        matched = self.store_match_map.get(g.relationship_id)
+        uri = self._format_game_uri(g)
 
-        fields = [
-            ("Title", g.title),
-            ("Relationship ID", g.relationship_id),
-            ("Namespace / Item / App", f"{g.namespace_id} / {g.item_id} / {g.app_name}"),
-            ("Install State", "Installed" if g.is_installed else "Uninstalled (Install on Demand)"),
-            ("Install Directory", g.install_dir or "(not installed)"),
-            ("Game Executable", g.full_exe_path or "(none)"),
-            ("Steam Status", f"In Steam (matches '{matched[1].appname}')" if matched else "Not Imported"),
-            ("Launcher Exe", epic_exe),
-            ("Indirect Launch URI", g.build_launch_uri(silent=silent, template=template)),
-            ("Categories", ", ".join(g.categories)),
-            ("Portrait Cover Art", g.portrait_image or "(none)"),
-            ("Source", g.source),
-        ]
-        dlg = ShortcutDetailsDialog(self, f"Epic Game: {g.title}", fields)
+        if isinstance(g, UbisoftGame):
+            ubi_exe = self.cfgUbisoftLauncherExe.ReadStringValue() or ""
+            fields = [
+                ("Title", g.title),
+                ("Ubisoft Game ID", g.game_id or "(not set — use 'Set Game ID...')"),
+                ("Space ID", g.space_id or "(none)"),
+                ("Install State", "Installed" if g.is_installed else "Uninstalled (Install on Demand)"),
+                ("Install Directory", g.install_dir or "(not installed)"),
+                ("Game Executable", g.full_exe_path or "(none)"),
+                ("Launch Arguments", g.launch_command or "(none)"),
+                ("Steam Status", f"In Steam (matches '{matched[1].appname}')" if matched else "Not Imported"),
+                ("Ubisoft Connect Exe", ubi_exe),
+                ("Indirect Launch URI", uri or "(requires numeric Game ID)"),
+                ("Cover Art / Icon", g.best_icon_path or g.art_url or "(none)"),
+                ("Source", g.source),
+            ]
+            dlg = ShortcutDetailsDialog(self, f"Ubisoft Connect Game: {g.title}", fields)
+        else:
+            epic_exe = self.cfgEpicLauncherExe.ReadStringValue() or ""
+            fields = [
+                ("Title", g.title),
+                ("Relationship ID", g.relationship_id),
+                ("Namespace / Item / App", f"{g.namespace_id} / {g.item_id} / {g.app_name}"),
+                ("Install State", "Installed" if g.is_installed else "Uninstalled (Install on Demand)"),
+                ("Install Directory", g.install_dir or "(not installed)"),
+                ("Game Executable", g.full_exe_path or "(none)"),
+                ("Launch Arguments", g.launch_command or "(none)"),
+                ("Steam Status", f"In Steam (matches '{matched[1].appname}')" if matched else "Not Imported"),
+                ("Launcher Exe", epic_exe),
+                ("Indirect Launch URI", uri),
+                ("Categories", ", ".join(g.categories)),
+                ("Portrait Cover Art", g.portrait_image or "(none)"),
+                ("Source", g.source),
+            ]
+            dlg = ShortcutDetailsDialog(self, f"Epic Game: {g.title}", fields)
+
         dlg.ShowModal()
         dlg.Destroy()
 
@@ -1576,21 +1918,31 @@ class SteamGameImporterFrame(wx.Frame):
     # ------------------------------------------------------------------
     def OnOpenSettings(self, event: Optional[wx.CommandEvent]) -> None:
         dlg = ConfigBookDialog.ConfigBookDialog(self, title="Steam Game Importer Configuration")
-        dlg.SetMinSize((680, 420))
+        dlg.SetMinSize((720, 440))
 
-        # Paths tab
-        dlg.AddConfigItem("Paths", "Steam Install Directory:", self.cfgSteamPath)
-        dlg.AddConfigItem("Paths", "Steam User Account ID:", self.cfgSteamAccountId)
-        dlg.AddConfigItem("Paths", "Epic Launcher Executable:", self.cfgEpicLauncherExe)
-        dlg.AddConfigItem("Paths", "Epic Launcher v2 Data Dir:", self.cfgEpicDataDir)
-        dlg.AddConfigItem("Paths", "Epic Legacy Manifests Dir:", self.cfgEpicLegacyDir)
-        dlg.AddConfigItem("Paths", "Python Executable (Streaming):", self.cfgPythonExe)
-        dlg.AddConfigItem("Paths", "EpicGameLauncher.py Script:", self.cfgStreamLauncherScript)
+        # Steam tab
+        dlg.AddConfigItem("Steam", "Steam Install Directory:", self.cfgSteamPath)
+        dlg.AddConfigItem("Steam", "Steam User Account ID:", self.cfgSteamAccountId)
+        dlg.AddConfigItem("Steam", "Python Executable (Streaming):", self.cfgPythonExe)
+
+        # Epic Games tab
+        dlg.AddConfigItem("Epic Games", "Epic Launcher Executable:", self.cfgEpicLauncherExe)
+        dlg.AddConfigItem("Epic Games", "Epic Launcher v2 Data Dir:", self.cfgEpicDataDir)
+        dlg.AddConfigItem("Epic Games", "Epic Legacy Manifests Dir:", self.cfgEpicLegacyDir)
+        dlg.AddConfigItem("Epic Games", "EpicGameLauncher.py Script:", self.cfgStreamLauncherScript)
+        dlg.AddConfigItem("Epic Games", "Steam Collection / Tag:", self.cfgSteamTag)
+        dlg.AddConfigItem("Epic Games", "Silent Launch (&silent=true):", self.cfgSilentLaunch)
+        dlg.AddConfigItem("Epic Games", "Indirect Launch URI Template:", self.cfgLaunchUriTemplate)
+
+        # Ubisoft Connect tab
+        dlg.AddConfigItem("Ubisoft Connect", "Ubisoft Connect Executable:", self.cfgUbisoftLauncherExe)
+        dlg.AddConfigItem("Ubisoft Connect", "Ubisoft Data Directory:", self.cfgUbisoftDataDir)
+        dlg.AddConfigItem("Ubisoft Connect", "Ubisoft .url Shortcuts Dir:", self.cfgUbisoftShortcutsDir)
+        dlg.AddConfigItem("Ubisoft Connect", "UbisoftGameLauncher.py Script:", self.cfgUbisoftStreamScript)
+        dlg.AddConfigItem("Ubisoft Connect", "Steam Collection / Tag:", self.cfgUbisoftSteamTag)
+        dlg.AddConfigItem("Ubisoft Connect", "Indirect Launch URI Template:", self.cfgUbisoftLaunchUriTemplate)
 
         # Import Options tab
-        dlg.AddConfigItem("Import Options", "Steam Collection / Tag:", self.cfgSteamTag)
-        dlg.AddConfigItem("Import Options", "Silent Launch (&silent=true):", self.cfgSilentLaunch)
-        dlg.AddConfigItem("Import Options", "Indirect Launch URI Template:", self.cfgLaunchUriTemplate)
         dlg.AddConfigItem("Import Options", "Copy Cached Cover Art to Steam Grid:", self.cfgImportCoverArt)
         dlg.AddConfigItem("Import Options", "Update Existing Matching Shortcuts:", self.cfgUpdateExisting)
         dlg.AddConfigItem("Import Options", "Backup shortcuts.vdf Before Saving:", self.cfgBackupShortcuts)
@@ -1604,10 +1956,14 @@ class SteamGameImporterFrame(wx.Frame):
         dlg.ShowModal()
         dlg.Destroy()
 
-        # Sync main window checkboxes with any changes made inside Configuration dialog
         self.chkHideDlc.SetValue(self.cfgHideDlc.ReadBooleanValue())
         self.chkHideImported.SetValue(self.cfgHideImported.ReadBooleanValue())
         self.chkInstalledOnly.SetValue(self.cfgInstalledOnly.ReadBooleanValue())
+        self.RefreshAll()
+
+    def OnStoreChanged(self, event: wx.CommandEvent) -> None:
+        self.checked_store_keys.clear()
+        self.txtStoreSearch.SetValue("")
         self.RefreshAll()
 
     def OnSteamAccountChanged(self, event: wx.CommandEvent) -> None:
@@ -1634,10 +1990,9 @@ class SteamGameImporterFrame(wx.Frame):
     def OnAbout(self, event: wx.CommandEvent) -> None:
         wx.MessageBox(
             "Steam Game Importer\n\n"
-            "Scans your Epic Games library (installed and uninstalled owned games) and imports "
-            "selected titles into Steam as non-Steam shortcuts using Epic Games Launcher's "
-            "indirect URI launch (com.epicgames.launcher://apps/...), enabling install-on-demand "
-            "directly from Steam.",
+            "Scans your Epic Games and Ubisoft Connect libraries and imports selected titles "
+            "into Steam as non-Steam shortcuts using Direct, Indirect (install-on-demand), "
+            "or Streaming Launcher modes.",
             "About Steam Game Importer",
             wx.OK | wx.ICON_INFORMATION,
             self,
