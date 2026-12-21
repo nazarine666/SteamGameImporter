@@ -12,7 +12,7 @@ A Windows desktop utility built with **wxPython** that scans your **Epic Games**
   1. **Indirect (`Epic (Indirect)` / `Ubisoft (Indirect)`)** — Launches via `EpicGamesLauncher.exe` (`com.epicgames.launcher://apps/...`) or `UbisoftConnect.exe` (`uplay://launch/<game_id>/0`) so games can be installed and launched on demand.
   2. **Direct (`Epic (Direct)` / `Ubisoft (Direct)`)** *(default)* — Identifies each installed game's executable (and any store launch arguments) and links to it directly, with an optional fallback to Indirect launch for uninstalled games.
   3. **Stream (`Epic (Launcher)` / `Ubisoft (Launcher)`)** — Launches via [EpicGameLauncher.py](EpicGameLauncher.py) or [UbisoftGameLauncher.py](UbisoftGameLauncher.py), which invoke the store's indirect launch and monitor processes launched from the game's installation directory until the game exits so Steam Streaming / Remote Play stays active for the full session.
-- **Cover Art & Safety:** Optionally copies locally cached cover art into Steam's `userdata/<id>/config/grid` folder, warns if Steam is currently running, and automatically creates timestamped backups of `shortcuts.vdf` (with a built-in restore option).
+- **Store Collections, Cover Art & Safety:** Automatically creates/reuses per-store Steam Collections (`Epic Games`, `Ubisoft Connect`) in Steam's `cloud-storage-namespace-1.json` and `localconfig.vdf` (plus a **Sync Collections** button to organize already-imported shortcuts), optionally copies locally cached cover art into Steam's `userdata/<id>/config/grid` folder, warns if Steam is currently running, and automatically creates timestamped backups before saving.
 
 ## Requirements
 

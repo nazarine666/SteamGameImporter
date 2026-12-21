@@ -7,16 +7,19 @@ Preserves all existing shortcut fields and types when modifying shortcuts.vdf.
 
 from __future__ import annotations
 
+import base64
 import binascii
 import ctypes
 import datetime
+import json
 import os
 import re
 import shutil
 import struct
+import time
 import winreg
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 # Binary VDF type tags
@@ -519,6 +522,477 @@ def get_grid_dir(steam_path: str, account_id: str) -> str:
     if not steam_path or not account_id:
         return ""
     return os.path.join(steam_path, "userdata", str(account_id), "config", "grid")
+
+
+def get_cloudstorage_path(steam_path: str, account_id: str) -> str:
+    if not steam_path or not account_id:
+        return ""
+    return os.path.join(
+        steam_path,
+        "userdata",
+        str(account_id),
+        "config",
+        "cloudstorage",
+        "cloud-storage-namespace-1.json",
+    )
+
+
+def get_localconfig_path(steam_path: str, account_id: str) -> str:
+    if not steam_path or not account_id:
+        return ""
+    return os.path.join(steam_path, "userdata", str(account_id), "config", "localconfig.vdf")
+
+
+# ----------------------------------------------------------------------
+# Modern Steam Collections (cloud-storage-namespace-1.json + localconfig.vdf)
+# ----------------------------------------------------------------------
+def _make_collection_id(collection_name: str) -> str:
+    """Create a deterministic Steam collection ID (same convention as Steam ROM Manager)."""
+    encoded = base64.b64encode(collection_name.encode("utf-8")).decode("ascii")
+    return f"sgi-{encoded}"
+
+
+def _backup_file(path: str) -> Optional[str]:
+    if not path or not os.path.isfile(path):
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = f"{path}.bak.{stamp}"
+    shutil.copy2(path, backup_path)
+    return backup_path
+
+
+def _atomic_write_text(path: str, text: str, encoding: str = "utf-8") -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding=encoding, newline="") as f:
+        f.write(text)
+    os.replace(tmp_path, path)
+
+
+def _vdf_unescape(text: str) -> str:
+    """Unescape a text-VDF quoted string value."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt in ("\\", '"'):
+                out.append(nxt)
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _vdf_escape(text: str) -> str:
+    """Escape a string value for embedding inside a text-VDF quoted string."""
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
+def _scan_vdf_quoted_string(text: str, start_quote_idx: int) -> Tuple[str, int]:
+    """
+    Starting at the opening '"' index in a text VDF file, return
+    (raw_inner_content, index_after_closing_quote).
+    """
+    i = start_quote_idx + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return text[start_quote_idx + 1:i], i + 1
+        i += 1
+    raise ValueError("Unterminated quoted string in VDF")
+
+
+def _find_webstorage_block_span(text: str) -> Optional[Tuple[int, int]]:
+    """
+    Locate the opening '{' and matching closing '}' indices of the "WebStorage"
+    block in localconfig.vdf, safely skipping quoted strings.
+    """
+    m = re.search(r'"WebStorage"\s*\{', text)
+    if not m:
+        return None
+    open_brace = text.index("{", m.start())
+    depth = 1
+    i = open_brace + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == '"':
+            _, i = _scan_vdf_quoted_string(text, i)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return open_brace, i
+        i += 1
+    return None
+
+
+def _find_vdf_key_value_in_span(text: str, start: int, end: int, target_key: str) -> Optional[Tuple[int, int, str]]:
+    """
+    Inside a flat VDF section span (between '{' and '}'), find a key-value pair
+    matching target_key. Returns (value_open_quote_idx, value_after_close_quote_idx, raw_value).
+    """
+    i = start + 1
+    while i < end:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == '"':
+            key_raw, after_key = _scan_vdf_quoted_string(text, i)
+            j = after_key
+            while j < end and text[j] in " \t\r\n":
+                j += 1
+            if j >= end:
+                break
+            if text[j] == '"':
+                val_raw, after_val = _scan_vdf_quoted_string(text, j)
+                if key_raw == target_key:
+                    return j, after_val, val_raw
+                i = after_val
+                continue
+            elif text[j] == "{":
+                # Skip nested block
+                depth = 1
+                k = j + 1
+                while k < end and depth > 0:
+                    if text[k] == '"':
+                        _, k = _scan_vdf_quoted_string(text, k)
+                        continue
+                    if text[k] == "{":
+                        depth += 1
+                    elif text[k] == "}":
+                        depth -= 1
+                    k += 1
+                i = k
+                continue
+        i += 1
+    return None
+
+
+def ensure_steam_collection(
+    cloudstorage_path: str,
+    collection_name: str,
+    create_backup: bool = True,
+) -> Tuple[str, bool]:
+    """
+    Ensure a Steam collection with the given name exists in cloud-storage-namespace-1.json.
+    Reuses any existing active (non-deleted) collection with a matching name (case-insensitive),
+    otherwise creates a new static collection entry.
+
+    Returns (collection_id, was_created).
+    """
+    name_clean = collection_name.strip()
+    if not name_clean:
+        raise ValueError("collection_name must not be empty")
+
+    entries: List[Any] = []
+    if cloudstorage_path and os.path.isfile(cloudstorage_path):
+        with open(cloudstorage_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, list):
+                entries = loaded
+
+    # 1. Search for an existing active collection with matching name
+    for item in entries:
+        if not (isinstance(item, list) and len(item) >= 2 and isinstance(item[0], str) and isinstance(item[1], dict)):
+            continue
+        key, meta = item[0], item[1]
+        if not key.startswith("user-collections.") or meta.get("is_deleted"):
+            continue
+        val_str = meta.get("value")
+        if not val_str:
+            continue
+        try:
+            col_obj = json.loads(val_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(col_obj, dict) and str(col_obj.get("name", "")).strip().lower() == name_clean.lower():
+            existing_id = str(col_obj.get("id") or key[len("user-collections."):])
+            return existing_id, False
+
+    # 2. Not found -> create a new static collection entry
+    col_id = _make_collection_id(name_clean)
+    col_key = f"user-collections.{col_id}"
+    now_ts = int(time.time())
+    col_value = json.dumps(
+        {
+            "id": col_id,
+            "name": name_clean,
+            "added": [],
+            "removed": [],
+        },
+        separators=(",", ":"),
+    )
+    new_meta = {
+        "key": col_key,
+        "timestamp": now_ts,
+        "value": col_value,
+        "conflictResolutionMethod": "custom",
+        "strMethodId": "union-collections",
+    }
+
+    # Replace if a deleted tombstone with the same key already exists
+    replaced = False
+    for idx, item in enumerate(entries):
+        if isinstance(item, list) and len(item) >= 2 and item[0] == col_key:
+            entries[idx] = [col_key, new_meta]
+            replaced = True
+            break
+    if not replaced:
+        entries.append([col_key, new_meta])
+
+    if create_backup and os.path.isfile(cloudstorage_path):
+        _backup_file(cloudstorage_path)
+
+    _atomic_write_text(cloudstorage_path, json.dumps(entries, separators=(",", ":")))
+    return col_id, True
+
+
+def update_localconfig_collections(
+    localconfig_path: str,
+    additions_by_col_id: Optional[Dict[str, Iterable[int]]] = None,
+    removals_appids: Optional[Iterable[int]] = None,
+    create_backup: bool = True,
+) -> int:
+    """
+    Update non-Steam shortcut memberships in localconfig.vdf under
+    WebStorage -> "user-collections".
+
+    Steam stores non-Steam shortcut AppIDs (unsigned 32-bit ints) in localconfig.vdf
+    keyed by collection ID from cloud-storage-namespace-1.json.
+
+    Returns total number of AppID membership changes applied.
+    """
+    if not localconfig_path or not os.path.isfile(localconfig_path):
+        return 0
+
+    with open(localconfig_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+
+    span = _find_webstorage_block_span(text)
+    if span is None:
+        return 0
+
+    open_brace, close_brace = span
+    found = _find_vdf_key_value_in_span(text, open_brace, close_brace, "user-collections")
+
+    collections_map: Dict[str, Any] = {}
+    if found is not None:
+        _, _, raw_val = found
+        unescaped = _vdf_unescape(raw_val)
+        if unescaped.strip():
+            try:
+                parsed = json.loads(unescaped)
+                if isinstance(parsed, dict):
+                    collections_map = parsed
+            except json.JSONDecodeError:
+                collections_map = {}
+
+    changes = 0
+
+    # Apply additions per collection ID
+    if additions_by_col_id:
+        for col_id, appids in additions_by_col_id.items():
+            if not col_id:
+                continue
+            entry = collections_map.get(col_id)
+            if not isinstance(entry, dict):
+                entry = {"id": col_id, "added": [], "removed": []}
+                collections_map[col_id] = entry
+            added_list = entry.setdefault("added", [])
+            removed_list = entry.setdefault("removed", [])
+            if not isinstance(added_list, list):
+                added_list = []
+                entry["added"] = added_list
+            if not isinstance(removed_list, list):
+                removed_list = []
+                entry["removed"] = removed_list
+
+            for raw_id in appids:
+                u32 = int(raw_id) & 0xFFFFFFFF
+                if u32 == 0:
+                    continue
+                if u32 in removed_list:
+                    removed_list[:] = [x for x in removed_list if x != u32]
+                    changes += 1
+                if u32 not in added_list:
+                    added_list.append(u32)
+                    changes += 1
+
+    # Apply removals across all collections
+    if removals_appids:
+        remove_set = {int(x) & 0xFFFFFFFF for x in removals_appids}
+        for col_entry in collections_map.values():
+            if not isinstance(col_entry, dict):
+                continue
+            added_list = col_entry.get("added")
+            if isinstance(added_list, list):
+                new_added = [x for x in added_list if (int(x) & 0xFFFFFFFF) not in remove_set]
+                if len(new_added) != len(added_list):
+                    changes += len(added_list) - len(new_added)
+                    col_entry["added"] = new_added
+
+    if changes == 0 and found is not None:
+        return 0
+
+    json_str = json.dumps(collections_map, separators=(",", ":"))
+    escaped_vdf = _vdf_escape(json_str)
+
+    if found is not None:
+        val_start, val_end, _ = found
+        new_text = text[:val_start] + f'"{escaped_vdf}"' + text[val_end:]
+    else:
+        newline = "\r\n" if "\r\n" in text[:4096] else "\n"
+        insert_line = f'\t\t"user-collections"\t\t"{escaped_vdf}"{newline}'
+        # Insert cleanly before the indentation preceding the closing '}' of WebStorage
+        line_start = text.rfind("\n", 0, close_brace) + 1
+        new_text = text[:line_start] + insert_line + text[line_start:]
+
+    if create_backup:
+        _backup_file(localconfig_path)
+
+    _atomic_write_text(localconfig_path, new_text, encoding="utf-8")
+    return changes
+
+
+def add_appids_to_steam_collection(
+    steam_path: str,
+    account_id: str,
+    collection_name: str,
+    unsigned_appids: Iterable[int],
+    create_backup: bool = True,
+) -> Tuple[str, bool, int]:
+    """
+    Ensure `collection_name` exists in Steam's cloud-storage-namespace-1.json and add all
+    provided non-Steam shortcut unsigned AppIDs to that collection in localconfig.vdf.
+
+    Returns (collection_id, collection_was_created, appid_changes_count).
+    """
+    appids_list = [int(a) & 0xFFFFFFFF for a in unsigned_appids if int(a) != 0]
+    if not collection_name or not collection_name.strip() or not appids_list:
+        return "", False, 0
+
+    cloudstorage_path = get_cloudstorage_path(steam_path, account_id)
+    localconfig_path = get_localconfig_path(steam_path, account_id)
+
+    col_id, was_created = ensure_steam_collection(
+        cloudstorage_path,
+        collection_name.strip(),
+        create_backup=create_backup,
+    )
+    changes = update_localconfig_collections(
+        localconfig_path,
+        additions_by_col_id={col_id: appids_list},
+        create_backup=create_backup,
+    )
+    return col_id, was_created, changes
+
+
+def remove_appids_from_steam_collections(
+    steam_path: str,
+    account_id: str,
+    unsigned_appids: Iterable[int],
+    create_backup: bool = True,
+) -> int:
+    """Remove deleted non-Steam shortcut AppIDs from localconfig.vdf collections."""
+    appids_list = [int(a) & 0xFFFFFFFF for a in unsigned_appids if int(a) != 0]
+    if not appids_list:
+        return 0
+    localconfig_path = get_localconfig_path(steam_path, account_id)
+    return update_localconfig_collections(
+        localconfig_path,
+        removals_appids=appids_list,
+        create_backup=create_backup,
+    )
+
+
+def sync_shortcuts_to_steam_collections(
+    steam_path: str,
+    account_id: str,
+    shortcuts: List[SteamShortcut],
+    epic_collection_name: str = "Epic Games",
+    ubisoft_collection_name: str = "Ubisoft Connect",
+    create_backup: bool = True,
+) -> Dict[str, Tuple[bool, int]]:
+    """
+    Assign all Epic and Ubisoft shortcuts in `shortcuts` to their respective Steam
+    collections (creating collections if needed). Uses each shortcut's tags if present,
+    or infers store collection from launch_type.
+
+    Returns {collection_name: (was_created, added_count)}.
+    """
+    grouped: Dict[str, List[int]] = {}
+    for sc in shortcuts:
+        u32 = sc.unsigned_appid
+        if u32 == 0:
+            continue
+        target_collections: List[str] = []
+        lt = sc.launch_type
+        if lt.startswith("Epic ") and epic_collection_name.strip():
+            target_collections.append(epic_collection_name.strip())
+        elif lt.startswith("Ubisoft ") and ubisoft_collection_name.strip():
+            target_collections.append(ubisoft_collection_name.strip())
+
+        for col_name in target_collections:
+            grouped.setdefault(col_name, []).append(u32)
+
+    if not grouped:
+        return {}
+
+    cloudstorage_path = get_cloudstorage_path(steam_path, account_id)
+    localconfig_path = get_localconfig_path(steam_path, account_id)
+
+    additions_by_col_id: Dict[str, List[int]] = {}
+    col_info: Dict[str, Tuple[str, bool]] = {}
+    backup_cloud = create_backup
+    for col_name, appids in grouped.items():
+        col_id, was_created = ensure_steam_collection(
+            cloudstorage_path,
+            col_name,
+            create_backup=backup_cloud,
+        )
+        if was_created:
+            backup_cloud = False  # Only need one backup per sync operation
+        additions_by_col_id[col_id] = appids
+        col_info[col_name] = (col_id, was_created)
+
+    total_changes = update_localconfig_collections(
+        localconfig_path,
+        additions_by_col_id=additions_by_col_id,
+        create_backup=create_backup,
+    )
+
+    results: Dict[str, Tuple[bool, int]] = {}
+    for col_name, (col_id, was_created) in col_info.items():
+        results[col_name] = (was_created, len(additions_by_col_id[col_id]) if total_changes >= 0 else 0)
+    return results
 
 
 def is_steam_running() -> bool:

@@ -38,6 +38,7 @@ from epic_library import (
 from steam_shortcuts import (
     SteamAccount,
     SteamShortcut,
+    add_appids_to_steam_collection,
     copy_steam_grid_art,
     create_steam_shortcut,
     detect_steam_path,
@@ -47,7 +48,9 @@ from steam_shortcuts import (
     is_steam_running,
     load_shortcuts,
     quote_steam_path,
+    remove_appids_from_steam_collections,
     save_shortcuts,
+    sync_shortcuts_to_steam_collections,
 )
 from ubisoft_library import (
     DEFAULT_UBISOFT_URI_TEMPLATE,
@@ -414,6 +417,13 @@ class SteamGameImporterFrame(wx.Frame):
         )
 
         # Shared import options
+        self.cfgAssignCollections = ConfigItem.ConfigItem(
+            self.config,
+            "/Import/AssignSteamCollections",
+            "Assign Imported Games to Steam Collections",
+            defaultValue=True,
+            variableType=ConfigItem.TYPE_BOOLEAN,
+        )
         self.cfgImportCoverArt = ConfigItem.ConfigItem(
             self.config,
             "/Import/ImportCoverArt",
@@ -560,6 +570,7 @@ class SteamGameImporterFrame(wx.Frame):
         # Actions menu
         act_menu = wx.Menu()
         mi_import = act_menu.Append(wx.ID_ANY, "&Import Selected Games to Steam\tCtrl+I")
+        mi_sync_cols = act_menu.Append(wx.ID_ANY, "&Sync Existing Shortcuts to Steam Collections")
         mi_remove = act_menu.Append(wx.ID_ANY, "&Remove Selected Steam Shortcuts")
 
         # Help menu
@@ -585,6 +596,7 @@ class SteamGameImporterFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.InvertStoreSelection(), mi_sel_invert)
 
         self.Bind(wx.EVT_MENU, self.OnImportSelected, mi_import)
+        self.Bind(wx.EVT_MENU, self.OnSyncSteamCollections, mi_sync_cols)
         self.Bind(wx.EVT_MENU, self.OnRemoveSteamShortcuts, mi_remove)
         self.Bind(wx.EVT_MENU, self.OnAbout, mi_about)
 
@@ -733,6 +745,13 @@ class SteamGameImporterFrame(wx.Frame):
         btn_row.Add(self.btnRemoveSteam, 0, wx.RIGHT, 6)
 
         btn_row.AddStretchSpacer(1)
+
+        self.btnSyncCollections = wx.Button(panel, label="Sync Collections")
+        self.btnSyncCollections.SetToolTip(
+            "Ensure Epic Games and Ubisoft Connect collections exist in Steam and assign existing shortcuts to them"
+        )
+        self.btnSyncCollections.Bind(wx.EVT_BUTTON, self.OnSyncSteamCollections)
+        btn_row.Add(self.btnSyncCollections, 0, wx.RIGHT, 6)
 
         self.btnRestoreBackup = wx.Button(panel, label="Restore Backup...")
         self.btnRestoreBackup.Bind(wx.EVT_BUTTON, self.OnRestoreBackup)
@@ -1471,6 +1490,7 @@ class SteamGameImporterFrame(wx.Frame):
                             self.checked_store_keys.add(g.relationship_id)
 
         update_existing = self.cfgUpdateExisting.ReadBooleanValue()
+        assign_collections = self.cfgAssignCollections.ReadBooleanValue()
         import_art = self.cfgImportCoverArt.ReadBooleanValue()
         do_backup = self.cfgBackupShortcuts.ReadBooleanValue()
         eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
@@ -1508,7 +1528,8 @@ class SteamGameImporterFrame(wx.Frame):
             confirm_lines.append(f"  Store Launcher Exe: {launcher_exe}")
         confirm_lines.extend(
             [
-                f"  Steam Tag: {steam_tag or '(none)'}",
+                f"  Steam Collection / Tag: {steam_tag or '(none)'}"
+                + (" (create/assign in Steam)" if (assign_collections and steam_tag) else ""),
                 f"  Copy cached cover art to Steam grid: {'Yes' if import_art else 'No'}",
                 f"  Target file: {shortcuts_path}",
             ]
@@ -1542,6 +1563,7 @@ class SteamGameImporterFrame(wx.Frame):
         skipped_no_id = 0
         fallback_indirect_count = 0
         art_copied = 0
+        imported_appids: List[int] = []
         cancelled = False
 
         self.progressBar.SetRange(max(len(selected_games), 1))
@@ -1648,6 +1670,7 @@ class SteamGameImporterFrame(wx.Frame):
                             )
                             art_copied += len(copied)
                         updated += 1
+                        imported_appids.append(sc.unsigned_appid)
                         self.checked_store_keys.discard(game.relationship_id)
                 else:
                     sc = create_steam_shortcut(
@@ -1670,6 +1693,7 @@ class SteamGameImporterFrame(wx.Frame):
                         )
                         art_copied += len(copied)
                     added += 1
+                    imported_appids.append(sc.unsigned_appid)
                     self.checked_store_keys.discard(game.relationship_id)
 
                 self.progressBar.SetValue(idx, checkDelta=False)
@@ -1711,6 +1735,23 @@ class SteamGameImporterFrame(wx.Frame):
             )
             return
 
+        collection_status = ""
+        if assign_collections and steam_tag and imported_appids:
+            steam_path = (self.cfgSteamPath.ReadStringValue() or "").strip()
+            acct_id = (self.cfgSteamAccountId.ReadStringValue() or "").strip()
+            try:
+                _, col_created, _ = add_appids_to_steam_collection(
+                    steam_path=steam_path,
+                    account_id=acct_id,
+                    collection_name=steam_tag,
+                    unsigned_appids=imported_appids,
+                    create_backup=do_backup,
+                )
+                verb = "created and assigned" if col_created else "assigned"
+                collection_status = f"Steam Collection '{steam_tag}': {verb} {len(imported_appids)} game(s)"
+            except Exception as exc:
+                collection_status = f"Warning: failed to update Steam collection '{steam_tag}': {exc}"
+
         self.RefreshAll()
 
         summary_lines = [
@@ -1728,6 +1769,8 @@ class SteamGameImporterFrame(wx.Frame):
             summary_lines.append(
                 f"Fell back to {store_short} (Indirect) for uninstalled games: {fallback_indirect_count}"
             )
+        if collection_status:
+            summary_lines.append(collection_status)
         if import_art:
             summary_lines.append(f"Grid cover images copied: {art_copied}")
         if backup_path:
@@ -1782,6 +1825,7 @@ class SteamGameImporterFrame(wx.Frame):
         shortcuts_path = self._current_shortcuts_path()
         do_backup = self.cfgBackupShortcuts.ReadBooleanValue()
         remove_set = set(selected_indices)
+        removed_appids = [self.steam_shortcuts[i].unsigned_appid for i in selected_indices]
         remaining = [sc for i, sc in enumerate(self.steam_shortcuts) if i not in remove_set]
 
         try:
@@ -1790,11 +1834,92 @@ class SteamGameImporterFrame(wx.Frame):
             wx.MessageBox(f"Failed to save shortcuts.vdf:\n{exc}", "Save Error", wx.OK | wx.ICON_ERROR, self)
             return
 
+        if self.cfgAssignCollections.ReadBooleanValue() and removed_appids:
+            try:
+                remove_appids_from_steam_collections(
+                    steam_path=(self.cfgSteamPath.ReadStringValue() or "").strip(),
+                    account_id=(self.cfgSteamAccountId.ReadStringValue() or "").strip(),
+                    unsigned_appids=removed_appids,
+                    create_backup=do_backup,
+                )
+            except Exception:
+                pass
+
         self.RefreshAll()
         msg = f"Removed {len(selected_indices)} shortcut(s)."
         if backup_path:
             msg += f" Backup: {os.path.basename(backup_path)}"
         self.SetStatusText(msg, 0)
+
+    def OnSyncSteamCollections(self, event: wx.CommandEvent) -> None:
+        steam_path = (self.cfgSteamPath.ReadStringValue() or "").strip()
+        acct_id = (self.cfgSteamAccountId.ReadStringValue() or "").strip()
+        if not steam_path or not acct_id:
+            wx.MessageBox(
+                "Steam installation path or Steam Account ID is not configured.",
+                "Steam Not Configured",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            return
+
+        epic_col = (self.cfgSteamTag.ReadStringValue() or "Epic Games").strip()
+        ubi_col = (self.cfgUbisoftSteamTag.ReadStringValue() or "Ubisoft Connect").strip()
+
+        epic_count = sum(1 for sc in self.steam_shortcuts if sc.launch_type.startswith("Epic "))
+        ubi_count = sum(1 for sc in self.steam_shortcuts if sc.launch_type.startswith("Ubisoft "))
+        if epic_count == 0 and ubi_count == 0:
+            wx.MessageBox(
+                "No Epic Games or Ubisoft Connect shortcuts were found in Steam's shortcuts.vdf.",
+                "Nothing to Sync",
+                wx.OK | wx.ICON_INFORMATION,
+                self,
+            )
+            return
+
+        confirm_lines = [
+            "Sync existing imported shortcuts into Steam Collections?\n",
+        ]
+        if epic_count:
+            confirm_lines.append(f"  '{epic_col}': {epic_count} Epic shortcut(s)")
+        if ubi_count:
+            confirm_lines.append(f"  '{ubi_col}': {ubi_count} Ubisoft shortcut(s)")
+        confirm_lines.append(
+            "\nMissing collections will be created in Steam's cloud-storage-namespace-1.json "
+            "and shortcut memberships will be updated in localconfig.vdf."
+        )
+        if wx.MessageBox("\n".join(confirm_lines), "Sync Steam Collections", wx.YES_NO | wx.ICON_QUESTION, self) != wx.YES:
+            return
+
+        if not self._warn_if_steam_running():
+            return
+
+        do_backup = self.cfgBackupShortcuts.ReadBooleanValue()
+        try:
+            results = sync_shortcuts_to_steam_collections(
+                steam_path=steam_path,
+                account_id=acct_id,
+                shortcuts=self.steam_shortcuts,
+                epic_collection_name=epic_col,
+                ubisoft_collection_name=ubi_col,
+                create_backup=do_backup,
+            )
+        except Exception as exc:
+            wx.MessageBox(
+                f"Failed to sync Steam collections:\n{exc}",
+                "Sync Error",
+                wx.OK | wx.ICON_ERROR,
+                self,
+            )
+            return
+
+        lines = ["Steam collections synced successfully:\n"]
+        for col_name, (was_created, count) in results.items():
+            status = "created" if was_created else "existing"
+            lines.append(f"  - {col_name} ({status}): {count} shortcut(s)")
+        lines.append("\nStart or restart Steam to see your updated collections.")
+        wx.MessageBox("\n".join(lines), "Collections Synced", wx.OK | wx.ICON_INFORMATION, self)
+        self.SetStatusText("Synced Steam collections.", 0)
 
     def OnRestoreBackup(self, event: wx.CommandEvent) -> None:
         shortcuts_path = self._current_shortcuts_path()
@@ -1943,6 +2068,7 @@ class SteamGameImporterFrame(wx.Frame):
         dlg.AddConfigItem("Ubisoft Connect", "Indirect Launch URI Template:", self.cfgUbisoftLaunchUriTemplate)
 
         # Import Options tab
+        dlg.AddConfigItem("Import Options", "Assign Imported Games to Steam Collections:", self.cfgAssignCollections)
         dlg.AddConfigItem("Import Options", "Copy Cached Cover Art to Steam Grid:", self.cfgImportCoverArt)
         dlg.AddConfigItem("Import Options", "Update Existing Matching Shortcuts:", self.cfgUpdateExisting)
         dlg.AddConfigItem("Import Options", "Backup shortcuts.vdf Before Saving:", self.cfgBackupShortcuts)
