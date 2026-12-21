@@ -562,7 +562,7 @@ def find_matching_steam_shortcut(
     if norm_game_title:
         for idx, sc in enumerate(shortcuts):
             lt = sc.launch_type
-            if lt.startswith("Ubisoft ") or lt == "Origin":
+            if lt.startswith("Ubisoft ") or lt.startswith("EA ") or lt == "Origin":
                 continue
             if normalize_title(sc.appname) == norm_game_title:
                 return idx, sc

@@ -22,6 +22,17 @@ import ConfigFile
 import ConfigItem
 import ExtendedDialogs
 
+from ea_library import (
+    DEFAULT_EA_URI_TEMPLATE,
+    EAGame,
+    build_ea_stream_launch_options,
+    detect_ea_data_dir,
+    detect_ea_games_dir,
+    detect_ea_launcher_exe,
+    detect_ea_stream_launcher_script,
+    find_matching_ea_shortcut,
+    scan_ea_library,
+)
 from epic_library import (
     DEFAULT_LAUNCH_URI_TEMPLATE,
     EpicGame,
@@ -69,13 +80,14 @@ APP_TITLE = "Steam Game Importer"
 
 STORE_EPIC = "Epic Games"
 STORE_UBISOFT = "Ubisoft Connect"
-STORES = [STORE_EPIC, STORE_UBISOFT]
+STORE_EA = "EA"
+STORES = [STORE_EPIC, STORE_UBISOFT, STORE_EA]
 
 IMPORT_MODE_INDIRECT = 0
 IMPORT_MODE_DIRECT = 1
 IMPORT_MODE_STREAM = 2
 
-StoreGame = Union[EpicGame, UbisoftGame]
+StoreGame = Union[EpicGame, UbisoftGame, EAGame]
 
 
 class ImportModeDialog(wx.Dialog):
@@ -112,6 +124,27 @@ class ImportModeDialog(wx.Dialog):
                 ),
                 IMPORT_MODE_STREAM: (
                     "Launches UbisoftGameLauncher.py, which triggers Ubisoft Connect's indirect "
+                    "launch and monitors processes from the game's installation directory until "
+                    "the game exits so Steam Streaming stays active."
+                ),
+            }
+        elif store_name == STORE_EA:
+            self._mode_choices = [
+                "Indirect — Launch via EALauncher.exe  [EA (Indirect)]",
+                "Direct — Launch the game executable directly  [EA (Direct)]",
+                "Stream — Launch via EAGameLauncher.py for Steam Streaming  [EA (Launcher)]",
+            ]
+            self._mode_descriptions = {
+                IMPORT_MODE_INDIRECT: (
+                    "Launches EALauncher.exe with the game's indirect URI "
+                    "(origin2://game/launch?offerIds=<offer_id>). Supports install on demand."
+                ),
+                IMPORT_MODE_DIRECT: (
+                    "Identifies each installed game's executable and uses it directly as the "
+                    "Steam shortcut target (plus any launch arguments from installerdata.xml)."
+                ),
+                IMPORT_MODE_STREAM: (
+                    "Launches EAGameLauncher.py, which triggers EALauncher.exe's indirect "
                     "launch and monitors processes from the game's installation directory until "
                     "the game exits so Steam Streaming stays active."
                 ),
@@ -280,6 +313,9 @@ class SteamGameImporterFrame(wx.Frame):
     def _is_ubisoft(self) -> bool:
         return self.active_store == STORE_UBISOFT
 
+    def _is_ea(self) -> bool:
+        return self.active_store == STORE_EA
+
     # ------------------------------------------------------------------
     # Configuration
     # ------------------------------------------------------------------
@@ -297,6 +333,11 @@ class SteamGameImporterFrame(wx.Frame):
         default_ubi_exe = detect_ubisoft_launcher_exe()
         default_ubi_data_dir = detect_ubisoft_data_dir()
         default_ubi_stream_script = detect_ubisoft_stream_launcher_script()
+
+        default_ea_exe = detect_ea_launcher_exe()
+        default_ea_games_dir = detect_ea_games_dir()
+        default_ea_data_dir = detect_ea_data_dir()
+        default_ea_stream_script = detect_ea_stream_launcher_script()
 
         # Steam & general paths
         self.cfgSteamPath = ConfigItem.ConfigItem(
@@ -413,6 +454,57 @@ class SteamGameImporterFrame(wx.Frame):
             "/Ubisoft/LaunchUriTemplate",
             "Ubisoft Indirect Launch URI Template",
             defaultValue=DEFAULT_UBISOFT_URI_TEMPLATE,
+            variableType=ConfigItem.TYPE_STRING,
+        )
+
+        # EA (EALauncher) paths & options
+        self.cfgEaLauncherExe = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/LauncherExe",
+            "EA Launcher Exe (EALauncher.exe)",
+            defaultValue=default_ea_exe,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+        self.cfgEaGamesDir = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/GamesDir",
+            "EA Games Install Dir",
+            defaultValue=default_ea_games_dir,
+            variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgEaDataDir = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/DataDir",
+            "EA Desktop Data Dir",
+            defaultValue=default_ea_data_dir,
+            variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgEaShortcutsDir = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/ShortcutsDir",
+            "EA .url Shortcuts Dir (Optional)",
+            defaultValue="",
+            variableType=ConfigItem.TYPE_DIRECTORY,
+        )
+        self.cfgEaStreamScript = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/StreamLauncherScript",
+            "EAGameLauncher.py Script",
+            defaultValue=default_ea_stream_script,
+            variableType=ConfigItem.TYPE_FILE,
+        )
+        self.cfgEaSteamTag = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/SteamTag",
+            "EA Steam Collection / Tag",
+            defaultValue="EA",
+            variableType=ConfigItem.TYPE_STRING,
+        )
+        self.cfgEaLaunchUriTemplate = ConfigItem.ConfigItem(
+            self.config,
+            "/EA/LaunchUriTemplate",
+            "EA Indirect Launch URI Template",
+            defaultValue=DEFAULT_EA_URI_TEMPLATE,
             variableType=ConfigItem.TYPE_STRING,
         )
 
@@ -972,6 +1064,17 @@ class SteamGameImporterFrame(wx.Frame):
                             if cand and cand.isdigit():
                                 g.game_id = cand
                 self.store_games = list(games)
+            elif self._is_ea():
+                ea_data_dir = (self.cfgEaDataDir.ReadStringValue() or "").strip()
+                ea_games_dir = (self.cfgEaGamesDir.ReadStringValue() or "").strip()
+                ea_shortcuts_dir = (self.cfgEaShortcutsDir.ReadStringValue() or "").strip()
+                self.store_games = list(
+                    scan_ea_library(
+                        ea_data_dir=ea_data_dir,
+                        ea_games_dir=ea_games_dir,
+                        shortcuts_dir=ea_shortcuts_dir,
+                    )
+                )
             else:
                 eglv2_dir = (self.cfgEpicDataDir.ReadStringValue() or "").strip()
                 legacy_dir = (self.cfgEpicLegacyDir.ReadStringValue() or "").strip()
@@ -1006,6 +1109,8 @@ class SteamGameImporterFrame(wx.Frame):
         for g in self.store_games:
             if isinstance(g, UbisoftGame):
                 match = find_matching_ubisoft_shortcut(g, self.steam_shortcuts)
+            elif isinstance(g, EAGame):
+                match = find_matching_ea_shortcut(g, self.steam_shortcuts)
             else:
                 match = find_matching_steam_shortcut(g, self.steam_shortcuts)
             if match is not None:
@@ -1014,6 +1119,9 @@ class SteamGameImporterFrame(wx.Frame):
     def _format_game_uri(self, game: StoreGame) -> str:
         if isinstance(game, UbisoftGame):
             tpl = (self.cfgUbisoftLaunchUriTemplate.ReadStringValue() or "").strip()
+            return game.build_launch_uri(template=tpl)
+        if isinstance(game, EAGame):
+            tpl = (self.cfgEaLaunchUriTemplate.ReadStringValue() or "").strip()
             return game.build_launch_uri(template=tpl)
         silent = self.cfgSilentLaunch.ReadBooleanValue()
         tpl = (self.cfgLaunchUriTemplate.ReadStringValue() or "").strip()
@@ -1098,11 +1206,21 @@ class SteamGameImporterFrame(wx.Frame):
             if installed_only and not g.is_installed:
                 continue
             if query:
-                extra = g.app_name if isinstance(g, EpicGame) else f"{g.game_id} {g.space_id} {g.source}"
+                if isinstance(g, EpicGame):
+                    extra = g.app_name
+                elif isinstance(g, UbisoftGame):
+                    extra = f"{g.game_id} {g.space_id} {g.source}"
+                else:
+                    extra = f"{g.offer_id} {g.content_id} {g.source}"
                 haystack = f"{g.title} {extra} {' '.join(g.categories)}".lower()
                 if query not in haystack:
                     continue
             filtered.append(g)
+
+        def _has_art(g: StoreGame) -> bool:
+            if isinstance(g, EAGame):
+                return bool(g.portrait_image or g.wide_image or g.hero_image or g.logo_image)
+            return bool(g.portrait_image or g.wide_image)
 
         def sort_key(g: StoreGame):
             in_steam = g.relationship_id in self.store_match_map
@@ -1113,8 +1231,7 @@ class SteamGameImporterFrame(wx.Frame):
             if self.store_sort_col == 2:
                 return (0 if in_steam else 1, g.title.lower())
             if self.store_sort_col == 3:
-                has_art = bool(g.portrait_image or g.wide_image)
-                return (0 if has_art else 1, g.title.lower())
+                return (0 if _has_art(g) else 1, g.title.lower())
             return (self._format_game_uri(g).lower(), g.title.lower())
 
         filtered.sort(key=sort_key, reverse=not self.store_sort_asc)
@@ -1130,10 +1247,12 @@ class SteamGameImporterFrame(wx.Frame):
                 in_steam = g.relationship_id in self.store_match_map
                 install_label = "Installed" if g.is_installed else "On-Demand"
                 steam_label = "In Steam" if in_steam else "Not Imported"
-                art_label = "Yes" if (g.portrait_image or g.wide_image) else "No"
+                art_label = "Yes" if _has_art(g) else "No"
                 uri = self._format_game_uri(g)
                 if not uri and isinstance(g, UbisoftGame):
                     uri = "(Numeric Game ID needed)"
+                elif not uri and isinstance(g, EAGame):
+                    uri = "(Offer ID unavailable — Direct only)"
 
                 item_idx = self.storeList.InsertItem(row, g.title)
                 self.storeList.SetItem(item_idx, 1, install_label)
@@ -1355,6 +1474,7 @@ class SteamGameImporterFrame(wx.Frame):
     def OnImportSelected(self, event: wx.CommandEvent) -> None:
         store_name = self.active_store
         is_ubisoft = self._is_ubisoft()
+        is_ea = self._is_ea()
 
         selected_games = [g for g in self.store_games if g.relationship_id in self.checked_store_keys]
         if not selected_games:
@@ -1406,6 +1526,13 @@ class SteamGameImporterFrame(wx.Frame):
             stream_script_label = "UbisoftGameLauncher.py"
             steam_tag = (self.cfgUbisoftSteamTag.ReadStringValue() or "").strip()
             store_short = "Ubisoft"
+        elif is_ea:
+            launcher_exe = (self.cfgEaLauncherExe.ReadStringValue() or "").strip()
+            launcher_label = "EALauncher.exe"
+            stream_script = (self.cfgEaStreamScript.ReadStringValue() or "").strip()
+            stream_script_label = "EAGameLauncher.py"
+            steam_tag = (self.cfgEaSteamTag.ReadStringValue() or "").strip()
+            store_short = "EA"
         else:
             launcher_exe = (self.cfgEpicLauncherExe.ReadStringValue() or "").strip()
             launcher_label = "EpicGamesLauncher.exe"
@@ -1618,6 +1745,13 @@ class SteamGameImporterFrame(wx.Frame):
                             game=game,
                             launch_uri=launch_uri,
                         )
+                    elif isinstance(game, EAGame):
+                        launch_options = build_ea_stream_launch_options(
+                            launcher_script=stream_script,
+                            ea_launcher_exe=launcher_exe,
+                            game=game,
+                            launch_uri=launch_uri,
+                        )
                     else:
                         launch_options = build_stream_launch_options(
                             launcher_script=stream_script,
@@ -1641,8 +1775,13 @@ class SteamGameImporterFrame(wx.Frame):
 
                 if isinstance(game, UbisoftGame):
                     match = find_matching_ubisoft_shortcut(game, shortcuts)
+                elif isinstance(game, EAGame):
+                    match = find_matching_ea_shortcut(game, shortcuts)
                 else:
                     match = find_matching_steam_shortcut(game, shortcuts)
+
+                hero_img = game.hero_image if isinstance(game, EAGame) else ""
+                logo_img = game.logo_image if isinstance(game, EAGame) else ""
 
                 if match is not None:
                     if not update_existing:
@@ -1666,6 +1805,8 @@ class SteamGameImporterFrame(wx.Frame):
                                 sc.unsigned_appid,
                                 portrait_image_path=game.portrait_image,
                                 wide_image_path=game.wide_image,
+                                hero_image_path=hero_img,
+                                logo_image_path=logo_img,
                                 overwrite=False,
                             )
                             art_copied += len(copied)
@@ -1689,6 +1830,8 @@ class SteamGameImporterFrame(wx.Frame):
                             sc.unsigned_appid,
                             portrait_image_path=game.portrait_image,
                             wide_image_path=game.wide_image,
+                            hero_image_path=hero_img,
+                            logo_image_path=logo_img,
                             overwrite=False,
                         )
                         art_copied += len(copied)
@@ -1865,12 +2008,14 @@ class SteamGameImporterFrame(wx.Frame):
 
         epic_col = (self.cfgSteamTag.ReadStringValue() or "Epic Games").strip()
         ubi_col = (self.cfgUbisoftSteamTag.ReadStringValue() or "Ubisoft Connect").strip()
+        ea_col = (self.cfgEaSteamTag.ReadStringValue() or "EA").strip()
 
         epic_count = sum(1 for sc in self.steam_shortcuts if sc.launch_type.startswith("Epic "))
         ubi_count = sum(1 for sc in self.steam_shortcuts if sc.launch_type.startswith("Ubisoft "))
-        if epic_count == 0 and ubi_count == 0:
+        ea_count = sum(1 for sc in self.steam_shortcuts if sc.launch_type.startswith("EA "))
+        if epic_count == 0 and ubi_count == 0 and ea_count == 0:
             wx.MessageBox(
-                "No Epic Games or Ubisoft Connect shortcuts were found in Steam's shortcuts.vdf.",
+                "No Epic Games, Ubisoft Connect, or EA shortcuts were found in Steam's shortcuts.vdf.",
                 "Nothing to Sync",
                 wx.OK | wx.ICON_INFORMATION,
                 self,
@@ -1884,6 +2029,8 @@ class SteamGameImporterFrame(wx.Frame):
             confirm_lines.append(f"  '{epic_col}': {epic_count} Epic shortcut(s)")
         if ubi_count:
             confirm_lines.append(f"  '{ubi_col}': {ubi_count} Ubisoft shortcut(s)")
+        if ea_count:
+            confirm_lines.append(f"  '{ea_col}': {ea_count} EA shortcut(s)")
         confirm_lines.append(
             "\nMissing collections will be created in Steam's cloud-storage-namespace-1.json "
             "and shortcut memberships will be updated in localconfig.vdf."
@@ -1902,6 +2049,7 @@ class SteamGameImporterFrame(wx.Frame):
                 shortcuts=self.steam_shortcuts,
                 epic_collection_name=epic_col,
                 ubisoft_collection_name=ubi_col,
+                ea_collection_name=ea_col,
                 create_backup=do_backup,
             )
         except Exception as exc:
@@ -2016,6 +2164,24 @@ class SteamGameImporterFrame(wx.Frame):
                 ("Source", g.source),
             ]
             dlg = ShortcutDetailsDialog(self, f"Ubisoft Connect Game: {g.title}", fields)
+        elif isinstance(g, EAGame):
+            ea_exe = self.cfgEaLauncherExe.ReadStringValue() or ""
+            fields = [
+                ("Title", g.title),
+                ("Offer ID", g.offer_id or "(none)"),
+                ("Content ID", g.content_id or "(none)"),
+                ("Install State", "Installed" if g.is_installed else "Uninstalled (Install on Demand)"),
+                ("Install Directory", g.install_dir or "(not installed)"),
+                ("Game Executable", g.full_exe_path or "(none)"),
+                ("Launch Arguments", g.launch_command or "(none)"),
+                ("Steam Status", f"In Steam (matches '{matched[1].appname}')" if matched else "Not Imported"),
+                ("EA Launcher Exe", ea_exe),
+                ("Indirect Launch URI", uri or "(unavailable)"),
+                ("Hero Artwork", g.hero_image or "(none)"),
+                ("Logo Artwork", g.logo_image or "(none)"),
+                ("Source", g.source),
+            ]
+            dlg = ShortcutDetailsDialog(self, f"EA Game: {g.title}", fields)
         else:
             epic_exe = self.cfgEpicLauncherExe.ReadStringValue() or ""
             fields = [
@@ -2067,6 +2233,15 @@ class SteamGameImporterFrame(wx.Frame):
         dlg.AddConfigItem("Ubisoft Connect", "Steam Collection / Tag:", self.cfgUbisoftSteamTag)
         dlg.AddConfigItem("Ubisoft Connect", "Indirect Launch URI Template:", self.cfgUbisoftLaunchUriTemplate)
 
+        # EA tab
+        dlg.AddConfigItem("EA", "EA Launcher Executable:", self.cfgEaLauncherExe)
+        dlg.AddConfigItem("EA", "EA Games Install Dir:", self.cfgEaGamesDir)
+        dlg.AddConfigItem("EA", "EA Desktop Data Dir:", self.cfgEaDataDir)
+        dlg.AddConfigItem("EA", "EA .url Shortcuts Dir:", self.cfgEaShortcutsDir)
+        dlg.AddConfigItem("EA", "EAGameLauncher.py Script:", self.cfgEaStreamScript)
+        dlg.AddConfigItem("EA", "Steam Collection / Tag:", self.cfgEaSteamTag)
+        dlg.AddConfigItem("EA", "Indirect Launch URI Template:", self.cfgEaLaunchUriTemplate)
+
         # Import Options tab
         dlg.AddConfigItem("Import Options", "Assign Imported Games to Steam Collections:", self.cfgAssignCollections)
         dlg.AddConfigItem("Import Options", "Copy Cached Cover Art to Steam Grid:", self.cfgImportCoverArt)
@@ -2116,7 +2291,7 @@ class SteamGameImporterFrame(wx.Frame):
     def OnAbout(self, event: wx.CommandEvent) -> None:
         wx.MessageBox(
             "Steam Game Importer\n\n"
-            "Scans your Epic Games and Ubisoft Connect libraries and imports selected titles "
+            "Scans your Epic Games, Ubisoft Connect, and EA libraries and imports selected titles "
             "into Steam as non-Steam shortcuts using Direct, Indirect (install-on-demand), "
             "or Streaming Launcher modes.",
             "About Steam Game Importer",

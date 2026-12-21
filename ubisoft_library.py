@@ -979,9 +979,9 @@ def find_matching_ubisoft_shortcut(
 
     if norm_title:
         for idx, sc in enumerate(shortcuts):
-            # Do not falsely match a shortcut explicitly imported from another store (e.g. Epic/Origin)
+            # Do not falsely match a shortcut explicitly imported from another store (e.g. Epic/EA)
             lt = sc.launch_type
-            if lt.startswith("Epic ") or lt == "Origin":
+            if lt.startswith("Epic ") or lt.startswith("EA ") or lt == "Origin":
                 continue
             if normalize_title(sc.appname) == norm_title:
                 return idx, sc

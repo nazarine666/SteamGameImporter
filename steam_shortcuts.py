@@ -149,6 +149,8 @@ class SteamShortcut:
             return "Epic (Launcher)"
         if "ubisoftgamelauncher.py" in opts_l or "ubisoftgamelauncher.py" in exe_l:
             return "Ubisoft (Launcher)"
+        if "eagamelauncher.py" in opts_l or "eagamelauncher.py" in exe_l:
+            return "EA (Launcher)"
 
         if "com.epicgames.launcher://" in opts_l or "com.epicgames.launcher://" in exe_l:
             if "powershell.exe" in exe_l:
@@ -162,6 +164,13 @@ class SteamShortcut:
         if any(name in exe_l for name in ("ubisoftconnect.exe", "upc.exe", "uplay.exe")):
             return "Ubisoft (Indirect)"
 
+        if "origin2://" in opts_l or "origin2://" in exe_l or "origin://" in opts_l or "origin://" in exe_l:
+            if "powershell.exe" in exe_l:
+                return "EA (PowerShell)"
+            return "EA (Indirect)"
+        if any(name in exe_l for name in ("ealauncher.exe", "eadesktop.exe", "origin.exe")):
+            return "EA (Indirect)"
+
         if (
             "epicgames" in exe_l
             or "-epicportal" in exe_l
@@ -173,8 +182,13 @@ class SteamShortcut:
         if "ubisoft" in exe_l or any(("ubisoft" in t or "uplay" in t) for t in tags_l):
             return "Ubisoft (Direct)"
 
-        if "origin://" in opts_l:
-            return "Origin"
+        if (
+            "origin games" in exe_l
+            or "ea games" in exe_l
+            or any(t in ("ea", "ea app", "ea games", "origin") for t in tags_l)
+        ):
+            return "EA (Direct)"
+
         return "External"
 
 
@@ -385,14 +399,18 @@ def copy_steam_grid_art(
     unsigned_appid: int,
     portrait_image_path: Optional[str] = None,
     wide_image_path: Optional[str] = None,
+    hero_image_path: Optional[str] = None,
+    logo_image_path: Optional[str] = None,
     overwrite: bool = False,
 ) -> List[str]:
     """
-    Copy local Epic cover art into Steam's userdata/<id>/config/grid directory.
+    Copy local cover/hero/logo art into Steam's userdata/<id>/config/grid directory.
 
     Steam filenames:
     - Portrait cover: <unsigned_appid>p.<ext>
     - Wide / capsule: <unsigned_appid>.<ext>
+    - Hero banner:    <unsigned_appid>_hero.<ext>
+    - Logo overlay:   <unsigned_appid>_logo.<ext>
     """
     copied: List[str] = []
     if not grid_dir:
@@ -402,6 +420,8 @@ def copy_steam_grid_art(
     pairs = [
         (portrait_image_path, f"{unsigned_appid}p"),
         (wide_image_path, f"{unsigned_appid}"),
+        (hero_image_path, f"{unsigned_appid}_hero"),
+        (logo_image_path, f"{unsigned_appid}_logo"),
     ]
     for src, stem in pairs:
         if not src or not os.path.isfile(src):
@@ -939,14 +959,14 @@ def sync_shortcuts_to_steam_collections(
     shortcuts: List[SteamShortcut],
     epic_collection_name: str = "Epic Games",
     ubisoft_collection_name: str = "Ubisoft Connect",
+    ea_collection_name: str = "EA",
     create_backup: bool = True,
 ) -> Dict[str, Tuple[bool, int]]:
     """
-    Assign all Epic and Ubisoft shortcuts in `shortcuts` to their respective Steam
-    collections (creating collections if needed). Uses each shortcut's tags if present,
-    or infers store collection from launch_type.
+    Assign all Epic, Ubisoft, and EA shortcuts in `shortcuts` to their respective Steam
+    collections (creating collections if needed).
 
-    Returns {collection_name: (was_created, added_count)}.
+    Returns {collection_name: (was_created, shortcut_count)}.
     """
     grouped: Dict[str, List[int]] = {}
     for sc in shortcuts:
@@ -959,6 +979,8 @@ def sync_shortcuts_to_steam_collections(
             target_collections.append(epic_collection_name.strip())
         elif lt.startswith("Ubisoft ") and ubisoft_collection_name.strip():
             target_collections.append(ubisoft_collection_name.strip())
+        elif lt.startswith("EA ") and ea_collection_name.strip():
+            target_collections.append(ea_collection_name.strip())
 
         for col_name in target_collections:
             grouped.setdefault(col_name, []).append(u32)
