@@ -7,7 +7,7 @@ A Windows desktop utility built with **wxPython** that scans your **Epic Games**
 - **Multi-Store Support:** Switch between **Epic Games**, **Ubisoft Connect**, and **EA** from the toolbar to browse and import games from each store.
   - **Epic Games:** Reads your full owned library (installed and uninstalled) from Epic Games Launcher v2 local cache, with legacy v1 `*.item` manifest fallback.
   - **Ubisoft Connect:** Discovers installed games from Windows Registry (`Ubisoft\Launcher\Installs` and `Uninstall\Uplay Install <id>`), plus legacy unencrypted `configurations` caches, optional `.url` shortcut folders, and Ubisoft Connect's owned library cache.
-  - **EA (EALauncher):** Discovers installed and previously-installed EA/Origin games from `C:\ProgramData\Origin\LocalContent\*.dat`, Windows Registry + `__Installer\installerdata.xml`, configurable EA Games install folders, optional `.url` shortcut folders, and local EA Desktop `SplashArtwork` hero/logo assets.
+  - **EA (EALauncher):** Discovers installed and uninstalled owned EA/Origin games from `C:\ProgramData\Origin\LocalContent\*.dat`, Windows Registry + `__Installer\installerdata.xml`, configurable EA Games install folders, EA Desktop catalog logs (`EABackgroundServiceVerbose.log` / `EADesktopVerbose.log`), optional `.url` shortcut folders, and local EA Desktop `SplashArtwork` hero/logo assets.
 - **Side-by-Side Library View:** Displays your current Steam non-Steam shortcuts alongside the selected store's library, with search, column sorting, duplicate detection, and persistent filters (hide DLC/extras, hide already imported, installed only).
 - **Three Launch Modes** (selectable via radio dialog before importing):
   1. **Indirect (`Epic (Indirect)` / `Ubisoft (Indirect)` / `EA (Indirect)`)** — Launches via `EpicGamesLauncher.exe` (`com.epicgames.launcher://apps/...`), `UbisoftConnect.exe` (`uplay://launch/<game_id>/0`), or `EALauncher.exe` (`origin2://game/launch?offerIds=<offer_id>`) so games can be installed and launched on demand.
@@ -68,7 +68,7 @@ python SteamGameImporter.py
 - `SteamGameImporter.py` — Main wxPython GUI application and configuration management.
 - `epic_library.py` — Epic Games Launcher v2 / legacy manifest scanner, indirect URI builder, and Steam shortcut matcher.
 - `ubisoft_library.py` — Ubisoft Connect scanner (Registry, legacy configurations, `.url` shortcuts, owned IndexedDB cache), indirect URI builder, and Steam shortcut matcher.
-- `ea_library.py` — EA App / Origin scanner (`LocalContent\*.dat`, Registry, `installerdata.xml`, `.url` shortcuts, `SplashArtwork`), indirect URI builder, and Steam shortcut matcher.
+- `ea_library.py` — EA App / Origin scanner (`LocalContent\*.dat`, Registry, `installerdata.xml`, EA Desktop catalog logs, `.url` shortcuts, `SplashArtwork`), indirect URI builder, and Steam shortcut matcher.
 - `steam_shortcuts.py` — Pure-Python binary VDF (`shortcuts.vdf`) reader/writer, Steam account discovery, Steam Collections (`cloud-storage-namespace-1.json` + `localconfig.vdf`), backup helper, and Steam grid artwork copier.
 - `EpicGameLauncher.py` — Standalone generic launcher wrapper for Epic Games Steam Streaming (`Epic (Launcher)` mode).
 - `UbisoftGameLauncher.py` — Standalone generic launcher wrapper for Ubisoft Connect Steam Streaming (`Ubisoft (Launcher)` mode).

@@ -9,8 +9,12 @@ Supports multiple local discovery sources (Windows, pure standard library):
    __Installer\\installerdata.xml manifest (title, contentID, runtime launcher exe/args).
 3. Configurable EA Games install directory (auto-detected from EA Desktop's machine.ini
    and standard EA Games / Origin Games paths) scanning for __Installer\\installerdata.xml.
-4. Optional user folder of '.url' shortcuts pointing to origin2:// or origin:// URIs.
-5. Local SplashArtwork cache (%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\SplashArtwork)
+4. EA Desktop catalog logs (C:\\ProgramData\\EA Desktop\\Logs\\EABackgroundServiceVerbose.log
+   and %LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\Logs\\EADesktopVerbose.log) —
+   provides owned uninstalled and installed Offer IDs, slugs, and base-game vs DLC
+   classification.
+5. Optional user folder of '.url' shortcuts pointing to origin2:// or origin:// URIs.
+6. Local SplashArtwork cache (%LOCALAPPDATA%\\Electronic Arts\\EA Desktop\\SplashArtwork)
    resolved via SHA-256 of offer_id / content_id for Steam hero and logo artwork.
 
 Indirect launch format:
@@ -84,6 +88,7 @@ class EAGame:
     title: str
     offer_id: str = ""
     content_id: str = ""
+    slug: str = ""
     is_installed: bool = False
     install_dir: str = ""
     launch_executable: str = ""
@@ -780,6 +785,184 @@ def scan_ea_shortcuts_dir(shortcuts_dir: str) -> List[EAGame]:
     return games
 
 
+_SLUG_LOWERCASE_WORDS = {
+    "a",
+    "an",
+    "and",
+    "as",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "of",
+    "on",
+    "or",
+    "the",
+    "to",
+    "with",
+}
+
+_SLUG_UPPERCASE_WORDS = {
+    "ii",
+    "iii",
+    "iv",
+    "v",
+    "vi",
+    "vii",
+    "viii",
+    "ix",
+    "x",
+    "ea",
+    "fc",
+    "f1",
+    "nhl",
+    "nfl",
+    "nba",
+    "ufc",
+    "pga",
+    "wrc",
+    "dlc",
+    "hd",
+    "vr",
+    "rpg",
+}
+
+_CATALOG_DLC_PATTERN = re.compile(
+    r"(?:^|[\s\-_])("
+    r"additional[\s\-_]+content|dlc|expansion|season[\s\-_]+pass|soundtrack|"
+    r"artbook|bonus[\s\-_]+content|editor|pack|kit|bundle|upgrade|avatar|"
+    r"shortcut|booster|currency|points|coins|preorder|pre[\s\-_]+order|skin|"
+    r"weapon|map[\s\-_]+pack|ost"
+    r")(?:$|[\s\-_])",
+    re.IGNORECASE,
+)
+
+
+def _slug_to_title(slug: str) -> str:
+    """Convert an EA catalog slug (e.g. 'dead-in-bermuda') into a clean display title."""
+    tokens = [t for t in re.split(r"[\-_]+", slug.strip()) if t]
+    if not tokens:
+        return slug.strip()
+
+    formatted: List[str] = []
+    last_idx = len(tokens) - 1
+    for i, tok in enumerate(tokens):
+        low = tok.lower()
+        if low == "vs":
+            formatted.append("vs.")
+        elif low in _SLUG_UPPERCASE_WORDS:
+            formatted.append(low.upper())
+        elif 0 < i < last_idx and low in _SLUG_LOWERCASE_WORDS:
+            formatted.append(low)
+        else:
+            formatted.append(tok[0].upper() + tok[1:].lower())
+    return " ".join(formatted)
+
+
+def scan_ea_catalog_logs(
+    ea_programdata_dir: str = r"C:\ProgramData\EA Desktop",
+    ea_data_dir: str = "",
+) -> List[EAGame]:
+    """
+    Scan EA Desktop's plaintext verbose logs for the full owned EA library
+    (including uninstalled games not present in legacy Origin LocalContent):
+      1. <ea_programdata_dir>\\Logs\\EABackgroundServiceVerbose.log (and .bak):
+         parseCatalogQueryResponse lines with offer ID, slug, and baseGameSlug.
+      2. <ea_data_dir>\\Logs\\EADesktopVerbose.log (and .bak):
+         getGameStatusV2 lines with offerId and slug (secondary fallback).
+    """
+    # Map offer_id_lower -> (offer_id, slug, base_slug, has_exact_base_slug)
+    entries: Dict[str, Tuple[str, str, str, bool]] = {}
+
+    bg_pattern = re.compile(
+        r"offer \[([^\]]+)\] has slug \[([^\]]+)\] and baseGameSlug \[([^\]]*)\]"
+    )
+    if ea_programdata_dir:
+        bg_logs_dir = os.path.join(ea_programdata_dir, "Logs")
+        # Read .bak first, then .log so the newest log overrides older mappings.
+        for fname in ("EABackgroundServiceVerbose.bak", "EABackgroundServiceVerbose.log"):
+            log_path = os.path.join(bg_logs_dir, fname)
+            if not os.path.isfile(log_path):
+                continue
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if "has slug [" not in line:
+                            continue
+                        m = bg_pattern.search(line)
+                        if not m:
+                            continue
+                        offer_id = m.group(1).strip()
+                        slug = m.group(2).strip()
+                        base_slug = m.group(3).strip()
+                        if offer_id and slug:
+                            entries[offer_id.lower()] = (offer_id, slug, base_slug, True)
+            except OSError:
+                continue
+
+    # Secondary fallback: EADesktopVerbose.log (only for offers not already parsed above)
+    data_dir = ea_data_dir or detect_ea_data_dir()
+    desktop_pattern = re.compile(r"offerId=\[([^\]]+)\]\s+slug=\[([^\]]+)\]")
+    if data_dir:
+        desktop_logs_dir = os.path.join(data_dir, "Logs")
+        for fname in ("EADesktopVerbose.bak", "EADesktopVerbose.log"):
+            log_path = os.path.join(desktop_logs_dir, fname)
+            if not os.path.isfile(log_path):
+                continue
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if "offerId=[" not in line or "slug=[" not in line:
+                            continue
+                        m = desktop_pattern.search(line)
+                        if not m:
+                            continue
+                        offer_id = m.group(1).strip()
+                        slug = m.group(2).strip()
+                        key = offer_id.lower()
+                        if offer_id and slug and key not in entries:
+                            entries[key] = (offer_id, slug, "", False)
+            except OSError:
+                continue
+
+    if not entries:
+        return []
+
+    # Sort deterministically: base games first, preferring Origin.OFR.* offers over legacy
+    # OFB-EAST/DR offers when multiple entitlements share the exact same base slug.
+    def _entry_sort_key(item: Tuple[str, str, str, bool]) -> Tuple[int, str, int, str]:
+        offer_id, slug, base_slug, has_base = item
+        if has_base:
+            is_dlc = bool(base_slug and slug.lower() != base_slug.lower())
+        else:
+            is_dlc = bool(_CATALOG_DLC_PATTERN.search(slug))
+        # Prefer newer Origin.OFR.* offer IDs when deduplicating uninstalled base offers
+        offer_rank = 0 if offer_id.lower().startswith("origin.ofr.") else 1
+        return (1 if is_dlc else 0, slug.lower(), offer_rank, offer_id.lower())
+
+    games: List[EAGame] = []
+    for offer_id, slug, base_slug, has_base in sorted(entries.values(), key=_entry_sort_key):
+        if has_base:
+            is_dlc = bool(base_slug and slug.lower() != base_slug.lower())
+        else:
+            is_dlc = bool(_CATALOG_DLC_PATTERN.search(slug))
+        title = _slug_to_title(slug)
+        games.append(
+            EAGame(
+                title=title,
+                offer_id=offer_id,
+                slug=slug,
+                is_installed=False,
+                is_dlc_or_extra=is_dlc,
+                source="CatalogLog",
+            )
+        )
+
+    return games
+
+
 # ----------------------------------------------------------------------
 # Combined Scanner & Steam Shortcut Matching
 # ----------------------------------------------------------------------
@@ -789,6 +972,7 @@ def scan_ea_library(
     local_content_dir: str = r"C:\ProgramData\Origin\LocalContent",
     shortcuts_dir: str = "",
     custom_offer_ids: Optional[Dict[str, str]] = None,
+    ea_programdata_dir: str = r"C:\ProgramData\EA Desktop",
 ) -> List[EAGame]:
     """
     Combine all local EA / Origin discovery sources into a unified, deduplicated list,
@@ -797,6 +981,7 @@ def scan_ea_library(
     merged_by_offer: Dict[str, EAGame] = {}
     merged_by_dir: Dict[str, EAGame] = {}
     merged_by_cid: Dict[str, EAGame] = {}
+    merged_by_slug: Dict[str, EAGame] = {}
     merged_by_title: Dict[str, EAGame] = {}
 
     def register_game(g: EAGame) -> None:
@@ -813,11 +998,13 @@ def scan_ea_library(
         dir_key = os.path.normcase(os.path.normpath(g.install_dir)) if g.install_dir else ""
         offer_key = g.offer_id.lower() if g.offer_id else ""
         cid_key = g.content_id.lower() if g.content_id else ""
+        slug_key = g.slug.lower() if g.slug else ""
 
         existing = (
             (merged_by_offer.get(offer_key) if offer_key else None)
             or (merged_by_dir.get(dir_key) if dir_key else None)
             or (merged_by_cid.get(cid_key) if cid_key else None)
+            or (merged_by_slug.get(slug_key) if slug_key else None)
             or (merged_by_title.get(norm_t) if norm_t else None)
         )
 
@@ -828,6 +1015,9 @@ def scan_ea_library(
             if not existing.content_id and g.content_id:
                 existing.content_id = g.content_id
                 merged_by_cid[g.content_id.lower()] = existing
+            if not existing.slug and g.slug:
+                existing.slug = g.slug
+                merged_by_slug[g.slug.lower()] = existing
             if not existing.is_installed and g.is_installed:
                 existing.is_installed = True
                 existing.install_dir = g.install_dir
@@ -847,6 +1037,8 @@ def scan_ea_library(
             merged_by_dir[dir_key] = g
         if cid_key:
             merged_by_cid[cid_key] = g
+        if slug_key:
+            merged_by_slug[slug_key] = g
         if norm_t:
             merged_by_title[norm_t] = g
 
@@ -875,14 +1067,34 @@ def scan_ea_library(
         for g in scan_ea_shortcuts_dir(shortcuts_dir):
             register_game(g)
 
-    # Deduplicate objects and attach SplashArtwork hero/logo images
+    # 5. EA Desktop verbose catalog logs (adds uninstalled owned games and attaches
+    #    slugs/offer IDs to already-discovered installed games).
     data_dir = ea_data_dir or detect_ea_data_dir()
+    catalog_games = scan_ea_catalog_logs(
+        ea_programdata_dir=ea_programdata_dir,
+        ea_data_dir=data_dir,
+    )
+    # Pass A: link slugs to already-registered games by exact offer_id first so
+    # alternate entitlements for the same base slug merge cleanly into the installed game.
+    for g in catalog_games:
+        offer_key = g.offer_id.lower() if g.offer_id else ""
+        if offer_key and offer_key in merged_by_offer:
+            existing = merged_by_offer[offer_key]
+            if g.slug and not existing.slug:
+                existing.slug = g.slug
+                merged_by_slug[g.slug.lower()] = existing
+    # Pass B: register remaining catalog games (merges duplicates by slug/title)
+    for g in catalog_games:
+        register_game(g)
+
+    # Deduplicate objects and attach SplashArtwork hero/logo images
     unique_games: List[EAGame] = []
     seen_objs = set()
     for collection in (
         merged_by_offer.values(),
         merged_by_dir.values(),
         merged_by_cid.values(),
+        merged_by_slug.values(),
         merged_by_title.values(),
     ):
         for g in collection:

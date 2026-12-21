@@ -840,7 +840,7 @@ class SteamGameImporterFrame(wx.Frame):
 
         self.btnSyncCollections = wx.Button(panel, label="Sync Collections")
         self.btnSyncCollections.SetToolTip(
-            "Ensure Epic Games and Ubisoft Connect collections exist in Steam and assign existing shortcuts to them"
+            "Ensure Epic Games, Ubisoft Connect, and EA collections exist in Steam and assign existing shortcuts to them"
         )
         self.btnSyncCollections.Bind(wx.EVT_BUTTON, self.OnSyncSteamCollections)
         btn_row.Add(self.btnSyncCollections, 0, wx.RIGHT, 6)
